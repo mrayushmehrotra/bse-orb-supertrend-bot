@@ -4,3 +4,4 @@ __pycache__/
 logs/
 .env
 *.csv
+shark_gold/local_creds.py

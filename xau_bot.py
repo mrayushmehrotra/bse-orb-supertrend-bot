@@ -54,6 +54,15 @@ def main(argv: list[str] | None = None) -> int:
 
     api_key = os.environ.get("SHARK_API_KEY", "").strip()
     api_secret = os.environ.get("SHARK_API_SECRET", "").strip()
+    if not api_key or not api_secret:
+        try:
+            from shark_gold.local_creds import SHARK_API_KEY, SHARK_API_SECRET
+
+            api_key = api_key or SHARK_API_KEY.strip()
+            api_secret = api_secret or SHARK_API_SECRET.strip()
+        except ImportError:
+            pass
+
     if mode == "live":
         if not api_key:
             api_key = getpass.getpass("Enter Shark Exchange API Key (hidden): ").strip()
