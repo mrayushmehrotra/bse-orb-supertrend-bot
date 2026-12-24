@@ -8,16 +8,24 @@ import signal
 import threading
 import uuid
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Sequence
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bot.indicators import Candle
 from shark_us.broker import USBroker, USStockLedger, USTradeRecord
 from shark_us.shark_api import SharkClient
 
-NY_TZ = ZoneInfo("America/New_York")
+
+def _get_ny_tz() -> tzinfo:
+    try:
+        return ZoneInfo("America/New_York")
+    except ZoneInfoNotFoundError:
+        return timezone(timedelta(hours=-5))
+
+
+NY_TZ = _get_ny_tz()
 logger = logging.getLogger(__name__)
 
 DEFAULT_US_PAIRS = (
