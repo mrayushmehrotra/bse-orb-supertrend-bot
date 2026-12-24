@@ -116,6 +116,16 @@ class USBroker(Protocol):
         tp_price: float,
     ) -> float: ...
 
+    def close_position(
+        self,
+        *,
+        pair: str,
+        position_side: str,
+        qty: float,
+        ref_price: float,
+        reason: str,
+    ) -> float: ...
+
 
 class PaperUSBroker:
     """Simulated execution using live Shark Exchange market data."""
@@ -132,7 +142,7 @@ class PaperUSBroker:
     ) -> float:
         oid = f"PAPER-{uuid.uuid4().hex[:8].upper()}"
         logger.info(
-            "[PAPER] %s %s qty=%.4f @ %.2f | SL=%.2f | TP=%.2f (1:1 R) | id=%s",
+            "[PAPER] %s %s qty=%.2f @ %.2f | SL=%.2f | TP=%.2f (1:1 R) | id=%s",
             side,
             pair,
             qty,
@@ -143,11 +153,23 @@ class PaperUSBroker:
         )
         return ref_price
 
+    def close_position(
+        self,
+        *,
+        pair: str,
+        position_side: str,
+        qty: float,
+        ref_price: float,
+        reason: str,
+    ) -> float:
+        logger.info("[PAPER] Close %s %s qty=%.2f @ %.2f (%s)", position_side, pair, qty, ref_price, reason)
+        return ref_price
+
 
 class LiveUSBroker:
-    """Live Shark Exchange execution with Market entry + 1:1 R SL & TP orders."""
+    """Live Shark Exchange execution with Market entry + 1:1 R TP/SL management."""
 
-    def __init__(self, client: SharkClient, margin_asset: str = "USDT") -> None:
+    def __init__(self, client: SharkClient, margin_asset: str = "INR") -> None:
         self.client = client
         self.margin_asset = margin_asset
 
@@ -168,23 +190,41 @@ class LiveUSBroker:
             pair=pair,
             side=entry_txn,
             quantity=qty,
+            reduce_only=False,
             margin_asset=self.margin_asset,
         )
-        logger.info("[LIVE] Market %s %s qty=%.4f resp=%s", entry_txn, pair, qty, resp)
+        logger.info("[LIVE] Market %s %s qty=%.2f resp=%s", entry_txn, pair, qty, resp)
 
-        sl_resp = self.client.place_stop_loss_order(
+        try:
+            tp_resp = self.client.place_take_profit_order(
+                pair=pair,
+                side=exit_txn,
+                quantity=qty,
+                tp_price=tp_price,
+                margin_asset=self.margin_asset,
+            )
+            logger.info("[LIVE] Placed 1:1R LIMIT TP=%.2f (%s)", tp_price, tp_resp)
+        except Exception as exc:
+            logger.warning("[LIVE] TP limit order skipped (%s); bot will monitor TP on candles.", exc)
+
+        return float(resp.get("price") or ref_price)
+
+    def close_position(
+        self,
+        *,
+        pair: str,
+        position_side: str,
+        qty: float,
+        ref_price: float,
+        reason: str,
+    ) -> float:
+        exit_txn = "SELL" if position_side == "LONG" else "BUY"
+        resp = self.client.place_market_order(
             pair=pair,
             side=exit_txn,
             quantity=qty,
-            stop_price=sl_price,
+            reduce_only=True,
             margin_asset=self.margin_asset,
         )
-        tp_resp = self.client.place_take_profit_order(
-            pair=pair,
-            side=exit_txn,
-            quantity=qty,
-            tp_price=tp_price,
-            margin_asset=self.margin_asset,
-        )
-        logger.info("[LIVE] Placed SL=%.2f (%s) and 1:1R TP=%.2f (%s)", sl_price, sl_resp, tp_price, tp_resp)
-        return ref_price
+        logger.info("[LIVE] Closed %s %s qty=%.2f (%s) resp=%s", position_side, pair, qty, reason, resp)
+        return float(resp.get("price") or ref_price)

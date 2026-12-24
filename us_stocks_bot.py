@@ -37,7 +37,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--pairs", default=",".join(DEFAULT_US_PAIRS), help="Comma-separated pairs")
     parser.add_argument("--ny-open", default="09:30", help="NY session start HH:MM EST (09:30 = 8:00 PM IST)")
     parser.add_argument("--orbs", default="30,60", help="Comma-separated ORB minutes to trade (default: 30,60)")
-    parser.add_argument("--margin-usdt", type=float, default=1.18, help="Margin per trade in USDT (~100 INR)")
+    parser.add_argument("--margin-asset", default="INR", choices=["INR", "USDT"], help="Shark wallet margin asset (default: INR)")
+    parser.add_argument("--margin-usdt", type=float, default=1.0, help="Margin per trade in USDT (~100 INR)")
     parser.add_argument("--leverage", type=float, default=10.0, help="Leverage multiplier (default: 10)")
     parser.add_argument("--poll-sec", type=int, default=5, help="Polling interval in seconds (default: 5)")
     return parser.parse_args(argv)
@@ -85,12 +86,13 @@ def main(argv: list[str] | None = None) -> int:
         orb_minutes_list=orb_minutes_list,
         margin_usdt_per_trade=max(0.1, float(args.margin_usdt)),
         leverage=max(1.0, float(args.leverage)),
+        margin_asset=args.margin_asset,
         poll_interval_sec=max(2, int(args.poll_sec)),
     )
     setup_logging(config.log_dir)
 
     client = SharkClient(api_key=config.api_key, api_secret=config.api_secret)
-    broker: USBroker = LiveUSBroker(client) if mode == "live" else PaperUSBroker()
+    broker: USBroker = LiveUSBroker(client, margin_asset=config.margin_asset) if mode == "live" else PaperUSBroker()
     run_us_stocks_bot(config=config, client=client, broker=broker)
     return 0
 

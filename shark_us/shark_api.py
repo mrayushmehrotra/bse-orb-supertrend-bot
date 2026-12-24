@@ -76,26 +76,26 @@ class SharkClient:
         if not self.api_key or not self.api_secret:
             raise SharkAPIError("Shark Exchange API Key and Secret are required.")
 
-        body = dict(payload)
-        body.setdefault("timestamp", int(time.time() * 1000))
-        url = f"{self.base_url}{path}"
-
-        if method.upper() == "GET":
-            qs = "&".join(f"{k}={v}" for k, v in sorted(body.items()))
-            sig = self._sign(qs)
-            headers = {"api-key": self.api_key, "signature": sig}
-            req_kwargs: dict[str, Any] = {"url": f"{url}?{qs}", "headers": headers}
-        else:
-            payload_str = json.dumps(body, separators=(",", ":"), sort_keys=True)
-            sig = self._sign(payload_str)
-            headers = {
-                "api-key": self.api_key,
-                "signature": sig,
-                "Content-Type": "application/json",
-            }
-            req_kwargs = {"url": url, "data": payload_str, "headers": headers}
-
         for attempt in range(1, retries + 1):
+            body = dict(payload)
+            body["timestamp"] = int(time.time() * 1000)
+            url = f"{self.base_url}{path}"
+
+            if method.upper() == "GET":
+                qs = "&".join(f"{k}={v}" for k, v in sorted(body.items()))
+                sig = self._sign(qs)
+                headers = {"api-key": self.api_key, "signature": sig}
+                req_kwargs: dict[str, Any] = {"url": f"{url}?{qs}", "headers": headers}
+            else:
+                payload_str = json.dumps(body, separators=(",", ":"), sort_keys=True)
+                sig = self._sign(payload_str)
+                headers = {
+                    "api-key": self.api_key,
+                    "signature": sig,
+                    "Content-Type": "application/json",
+                }
+                req_kwargs = {"url": url, "data": payload_str, "headers": headers}
+
             try:
                 resp = self.session.request(method.upper(), timeout=self.timeout, **req_kwargs)
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
@@ -152,6 +152,7 @@ class SharkClient:
         pair: str,
         side: str,
         quantity: float,
+        reduce_only: bool = False,
         margin_asset: str = "USDT",
     ) -> dict[str, Any]:
         """Place a MARKET futures order via POST /v1/order/place-order."""
@@ -163,6 +164,7 @@ class SharkClient:
                 "side": side,
                 "type": "MARKET",
                 "quantity": quantity,
+                "reduceOnly": reduce_only,
                 "marginAsset": margin_asset,
                 "placeType": "ORDER_FORM",
             },

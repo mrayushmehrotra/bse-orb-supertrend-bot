@@ -42,10 +42,11 @@ class USStockConfig:
     ny_open_time: str = "09:30"  # "09:30" EST = 20:00 IST (8:00 PM IST)
     orb_minutes_list: tuple[int, ...] = (30, 60)  # Trade BOTH 30m (8:00-8:30 PM IST) and 60m (8:00-9:00 PM IST)
     rr_ratio: float = 1.0  # 1:1 R
-    margin_usdt_per_trade: float = 1.18  # ~100 INR
-    leverage: float = 10.0  # 10x leverage -> ~11.80 USDT (~1,000 INR) notional
-    lot_step: float = 0.001
-    min_qty: float = 0.001
+    margin_usdt_per_trade: float = 1.0  # ~100 INR
+    leverage: float = 10.0  # 10x leverage -> ~10 USDT (~1,000 INR) notional
+    lot_step: float = 0.01  # Shark US stocks quantityPrecision=2
+    min_qty: float = 0.01
+    margin_asset: str = "INR"
     entry_cutoff_hours: float = 6.0
     poll_interval_sec: int = 5
     log_dir: Path = field(default_factory=lambda: Path("logs"))
@@ -104,10 +105,17 @@ class NYORBStockStrategy:
         if self.position is None:
             return
         pos = self.position
+        actual_exit = self.broker.close_position(
+            pair=self.pair,
+            position_side=pos.side,
+            qty=pos.qty,
+            ref_price=exit_price,
+            reason=reason,
+        )
         pnl = (
-            (exit_price - pos.entry_price) * pos.qty
+            (actual_exit - pos.entry_price) * pos.qty
             if pos.side == "LONG"
-            else (pos.entry_price - exit_price) * pos.qty
+            else (pos.entry_price - actual_exit) * pos.qty
         )
         rec = USTradeRecord(
             trade_id=pos.trade_id,
