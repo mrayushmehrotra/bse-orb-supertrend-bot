@@ -254,7 +254,7 @@ def load_configs_interactive(argv: list[str] | None = None) -> list[BotConfig]:
 
     print("\n=== ORB + Supertrend(10, 3) Bot (INDstocks) ===\n")
 
-    selected_mode = "dual" if args.dual else (args.mode or _prompt_choice("Select mode", ["paper", "live", "dual"], "paper"))
+    selected_mode = "dual" if args.dual else (args.mode or _prompt_choice("Select mode", ["dual", "paper", "live"], "dual"))
 
     if selected_mode == "dual":
         access_token = _prompt_token(force_prompt=args.prompt_creds)
