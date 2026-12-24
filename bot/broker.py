@@ -54,18 +54,21 @@ class CompletedTrade:
 
 
 class TradeLedger:
-    """Persists full trade history and PnL summary to logs/<mode>_trades.json."""
+    """Persists full trade history and PnL summary to logs/<mode>_<symbol>_trades.json."""
 
     def __init__(
         self,
         log_dir: Path,
         mode: str,
+        symbol: str = "BSE",
         starting_capital_inr: float = 10_000.0,
     ) -> None:
         self.log_dir = log_dir
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.mode = mode.upper()
-        self.json_path = self.log_dir / f"{mode.lower()}_trades.json"
+        self.symbol = symbol.upper()
+        safe_sym = "".join(ch for ch in self.symbol.lower() if ch.isalnum() or ch in ("_", "-"))
+        self.json_path = self.log_dir / f"{mode.lower()}_{safe_sym}_trades.json"
         self.starting_capital_inr = float(starting_capital_inr)
         self.trades: list[dict[str, Any]] = []
         self.open_position: dict[str, Any] | None = None

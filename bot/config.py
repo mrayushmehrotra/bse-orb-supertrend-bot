@@ -21,13 +21,14 @@ DEFAULT_STOCK_SYMBOL = "BSE"
 
 @dataclass
 class BotConfig:
-    """Runtime configuration for the 60m ORB + Supertrend(10, 3) bot."""
+    """Runtime configuration for the ORB + Supertrend(10, 3) bot."""
 
     mode: ModeType
     access_token: str
     symbol: str = DEFAULT_STOCK_SYMBOL
     qty: int | None = None
     capital_inr: float = DEFAULT_PAPER_CAPITAL_INR
+    leverage: float = 1.0
     product: ProductType = "INTRADAY"
     direction: DirectionType = "BOTH"
     security_id: str | None = None
@@ -35,6 +36,9 @@ class BotConfig:
     timeframe_minutes: int = 5
     supertrend_period: int = 10
     supertrend_multiplier: float = 3.0
+    entry_cutoff_time: str | None = None
+    min_or_pct: float = 0.0
+    max_or_pct: float | None = None
     max_trades_per_day: int = 2
     square_off_time: str = "15:15"
     poll_interval_sec: int = 5
@@ -97,53 +101,9 @@ def _prompt_int(prompt: str, default: int, minimum: int = 1) -> int:
         print(f"Please enter an integer >= {minimum}.")
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments."""
-    parser = argparse.ArgumentParser(
-        description="60m ORB (5m TF) + Supertrend(10, 3) Bot using INDstocks API",
-    )
-    parser.add_argument("--mode", choices=["paper", "live"], help="Trading mode (paper or live)")
-    parser.add_argument(
-        "--symbol",
-        help=f"Stock symbol or security ID (default: {DEFAULT_STOCK_SYMBOL})",
-    )
-    parser.add_argument("--security-id", help="Explicit security_id (skips symbol lookup)")
-    parser.add_argument("--qty", type=int, help="Fixed order quantity (optional; paper mode auto-sizes from capital)")
-    parser.add_argument(
-        "--capital",
-        type=float,
-        default=DEFAULT_PAPER_CAPITAL_INR,
-        help=f"Capital in INR for position sizing in paper mode (default: {DEFAULT_PAPER_CAPITAL_INR:.0f})",
-    )
-    parser.add_argument("--product", choices=["INTRADAY", "CNC"], default="INTRADAY", help="Product type")
-    parser.add_argument(
-        "--direction",
-        choices=["BOTH", "LONG_ONLY", "SHORT_ONLY"],
-        default="BOTH",
-        help="Allowed trade direction",
-    )
-    parser.add_argument("--max-trades", type=int, default=2, help="Max trades per day (default: 2)")
-    parser.add_argument("--square-off", default="15:15", help="Intraday square-off IST HH:MM (default: 15:15)")
-    parser.add_argument("--poll-sec", type=int, default=5, help="Polling interval in seconds (default: 5)")
-    parser.add_argument("--prompt-creds", action="store_true", help="Force interactive credential prompt")
-    return parser.parse_args(argv)
-
-
-def load_config_interactive(argv: list[str] | None = None) -> BotConfig:
-    """Build BotConfig from CLI args, prompting interactively for mode, stock, and credentials."""
-    args = parse_args(argv)
-
-    print("\n=== 60m ORB + Supertrend(10, 3) Bot (INDstocks) ===\n")
-
-    mode = args.mode or _prompt_choice("Select mode", ["paper", "live"], "paper")
-
-    symbol = (args.symbol or "").strip().upper()
-    if not symbol:
-        raw_symbol = input(f"Enter stock symbol (default: {DEFAULT_STOCK_SYMBOL}): ").strip().upper()
-        symbol = raw_symbol or DEFAULT_STOCK_SYMBOL
-
-    # Credentials prompt on CLI
-    saved_token = None if args.prompt_creds else _load_saved_token()
+def _prompt_token(force_prompt: bool = False) -> str:
+    """Prompt for INDstocks API Access Token on CLI."""
+    saved_token = None if force_prompt else _load_saved_token()
     access_token = ""
     if saved_token:
         use_saved = _prompt_choice(
@@ -168,13 +128,150 @@ def load_config_interactive(argv: list[str] | None = None) -> BotConfig:
         if save_choice == "yes":
             _save_token(access_token)
 
+    return access_token
+
+
+def build_adanipower_live_preset(access_token: str, *, mode: ModeType = "live") -> BotConfig:
+    """ADANIPOWER 30m ORB + 5m Supertrend(10,3) | 12:30 cutoff | OR <= 2.5% | 7k @ 5x MIS."""
+    return BotConfig(
+        mode=mode,
+        access_token=access_token,
+        symbol="ADANIPOWER",
+        qty=None,
+        capital_inr=7_000.0,
+        leverage=5.0,
+        product="INTRADAY",
+        direction="BOTH",
+        orb_minutes=30,
+        timeframe_minutes=5,
+        supertrend_period=10,
+        supertrend_multiplier=3.0,
+        entry_cutoff_time="12:30",
+        min_or_pct=0.0,
+        max_or_pct=2.5,
+        max_trades_per_day=1,
+        square_off_time="15:15",
+    )
+
+
+def build_bse_paper_preset(access_token: str) -> BotConfig:
+    """BSE 60m ORB + 5m Supertrend(10,3) | 10k INR Paper mode."""
+    return BotConfig(
+        mode="paper",
+        access_token=access_token,
+        symbol="BSE",
+        qty=None,
+        capital_inr=DEFAULT_PAPER_CAPITAL_INR,
+        leverage=1.0,
+        product="INTRADAY",
+        direction="BOTH",
+        orb_minutes=60,
+        timeframe_minutes=5,
+        supertrend_period=10,
+        supertrend_multiplier=3.0,
+        max_trades_per_day=2,
+        square_off_time="15:15",
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments."""
+    parser = argparse.ArgumentParser(
+        description="ORB (5m TF) + Supertrend(10, 3) Bot using INDstocks API",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["paper", "live", "dual"],
+        help="Trading mode: paper, live, or dual (BSE paper + ADANIPOWER live simultaneously)",
+    )
+    parser.add_argument("--dual", action="store_true", help="Run BSE Paper + ADANIPOWER Live simultaneously")
+    parser.add_argument("--symbol", help=f"Stock symbol or security ID (default: {DEFAULT_STOCK_SYMBOL})")
+    parser.add_argument("--security-id", help="Explicit security_id (skips symbol lookup)")
+    parser.add_argument("--qty", type=int, help="Fixed order quantity (optional; auto-sizes from capital*leverage)")
+    parser.add_argument(
+        "--capital",
+        type=float,
+        default=DEFAULT_PAPER_CAPITAL_INR,
+        help=f"Capital in INR for position sizing (default: {DEFAULT_PAPER_CAPITAL_INR:.0f})",
+    )
+    parser.add_argument("--leverage", type=float, default=1.0, help="Intraday leverage multiplier (e.g. 5.0 for 5x MIS)")
+    parser.add_argument("--orb-minutes", type=int, default=60, help="Opening range duration in minutes (e.g. 30 or 60)")
+    parser.add_argument("--entry-cutoff", default=None, help="Cutoff IST HH:MM for new entries (e.g. 12:30)")
+    parser.add_argument("--min-or-pct", type=float, default=0.0, help="Minimum OR range %% filter (default: 0.0)")
+    parser.add_argument("--max-or-pct", type=float, default=None, help="Maximum OR range %% filter (e.g. 2.5)")
+    parser.add_argument("--product", choices=["INTRADAY", "CNC"], default="INTRADAY", help="Product type")
+    parser.add_argument(
+        "--direction",
+        choices=["BOTH", "LONG_ONLY", "SHORT_ONLY"],
+        default="BOTH",
+        help="Allowed trade direction",
+    )
+    parser.add_argument("--max-trades", type=int, default=2, help="Max trades per day (default: 2)")
+    parser.add_argument("--square-off", default="15:15", help="Intraday square-off IST HH:MM (default: 15:15)")
+    parser.add_argument("--poll-sec", type=int, default=5, help="Polling interval in seconds (default: 5)")
+    parser.add_argument("--prompt-creds", action="store_true", help="Force interactive credential prompt")
+    return parser.parse_args(argv)
+
+
+def load_configs_interactive(argv: list[str] | None = None) -> list[BotConfig]:
+    """Build one or more BotConfigs from CLI args and interactive prompts."""
+    args = parse_args(argv)
+
+    print("\n=== ORB + Supertrend(10, 3) Bot (INDstocks) ===\n")
+
+    selected_mode = "dual" if args.dual else (args.mode or _prompt_choice("Select mode", ["paper", "live", "dual"], "paper"))
+
+    if selected_mode == "dual":
+        access_token = _prompt_token(force_prompt=args.prompt_creds)
+        bse_cfg = build_bse_paper_preset(access_token)
+        adani_cfg = build_adanipower_live_preset(access_token, mode="live")
+        print(
+            "\n[DUAL MODE]\n"
+            "  1) PAPER: BSE (60m ORB | 5m ST(10,3) | INR 10,000 | 1x)\n"
+            "  2) LIVE : ADANIPOWER (30m ORB | 5m ST(10,3) | Cutoff 12:30 | OR<=2.5% | INR 7,000 @ 5x MIS)\n"
+        )
+        confirm = _prompt_choice(
+            "LIVE WARNING: Real orders will be placed for ADANIPOWER while BSE runs in Paper mode. Continue?",
+            ["yes", "no"],
+            "no",
+        )
+        if confirm != "yes":
+            raise SystemExit("Aborted by user.")
+        return [bse_cfg, adani_cfg]
+
+    symbol = (args.symbol or "").strip().upper()
+    if not symbol:
+        raw_symbol = input(f"Enter stock symbol (default: {DEFAULT_STOCK_SYMBOL}): ").strip().upper()
+        symbol = raw_symbol or DEFAULT_STOCK_SYMBOL
+
+    access_token = _prompt_token(force_prompt=args.prompt_creds)
+
+    if symbol == "ADANIPOWER" and args.orb_minutes == 60 and args.entry_cutoff is None and args.max_or_pct is None:
+        use_preset = _prompt_choice(
+            "Use optimized ADANIPOWER preset (30m ORB, 12:30 cutoff, OR<=2.5%, INR 7,000 @ 5x MIS)?",
+            ["yes", "no"],
+            "yes",
+        )
+        if use_preset == "yes":
+            cfg = build_adanipower_live_preset(access_token, mode=selected_mode)  # type: ignore[arg-type]
+            if selected_mode == "live":
+                confirm = _prompt_choice(
+                    f"LIVE MODE WARNING: Real orders will be placed for {cfg.symbol} (INR 7,000 @ 5x MIS). Continue?",
+                    ["yes", "no"],
+                    "no",
+                )
+                if confirm != "yes":
+                    raise SystemExit("Aborted by user.")
+            return [cfg]
+
     product: ProductType = args.product  # type: ignore[assignment]
     direction: DirectionType = args.direction  # type: ignore[assignment]
     qty: int | None = args.qty if (args.qty and args.qty > 0) else None
 
-    if mode == "live":
-        if qty is None:
-            qty = _prompt_int("Enter order quantity", default=1, minimum=1)
+    if selected_mode == "live":
+        if qty is None and args.leverage <= 1.0:
+            qty = _prompt_int("Enter order quantity (or 0 to auto-size from capital)", default=0, minimum=0)
+            qty = qty if qty > 0 else None
         product = _prompt_choice("Select product", ["INTRADAY", "CNC"], product)  # type: ignore[assignment]
         if product == "CNC":
             direction = "LONG_ONLY"
@@ -185,7 +282,7 @@ def load_config_interactive(argv: list[str] | None = None) -> BotConfig:
                 direction,
             )
         confirm = _prompt_choice(
-            f"LIVE MODE WARNING: Real orders will be placed for {symbol} qty={qty} ({product}). Continue?",
+            f"LIVE MODE WARNING: Real orders will be placed for {symbol} ({product}). Continue?",
             ["yes", "no"],
             "no",
         )
@@ -195,20 +292,32 @@ def load_config_interactive(argv: list[str] | None = None) -> BotConfig:
         if product == "CNC":
             direction = "LONG_ONLY"
         print(
-            f"\n[Paper Mode] Stock={symbol} | Capital=INR {args.capital:,.2f} | "
-            f"60m ORB (5m TF) + Supertrend(10, 3)\n"
+            f"\n[Paper Mode] Stock={symbol} | Capital=INR {args.capital:,.2f} x{args.leverage:g} | "
+            f"{args.orb_minutes}m ORB (5m TF) + Supertrend(10, 3)\n"
         )
 
-    return BotConfig(
-        mode=mode,  # type: ignore[arg-type]
-        access_token=access_token,
-        symbol=symbol,
-        security_id=args.security_id,
-        qty=qty,
-        capital_inr=max(100.0, float(args.capital)),
-        product=product,
-        direction=direction,
-        max_trades_per_day=max(1, args.max_trades),
-        square_off_time=args.square_off,
-        poll_interval_sec=max(2, args.poll_sec),
-    )
+    return [
+        BotConfig(
+            mode=selected_mode,  # type: ignore[arg-type]
+            access_token=access_token,
+            symbol=symbol,
+            security_id=args.security_id,
+            qty=qty,
+            capital_inr=max(100.0, float(args.capital)),
+            leverage=max(1.0, float(args.leverage)),
+            product=product,
+            direction=direction,
+            orb_minutes=max(5, int(args.orb_minutes)),
+            entry_cutoff_time=args.entry_cutoff,
+            min_or_pct=max(0.0, float(args.min_or_pct)),
+            max_or_pct=float(args.max_or_pct) if args.max_or_pct is not None else None,
+            max_trades_per_day=max(1, args.max_trades),
+            square_off_time=args.square_off,
+            poll_interval_sec=max(2, args.poll_sec),
+        )
+    ]
+
+
+def load_config_interactive(argv: list[str] | None = None) -> BotConfig:
+    """Backward-compatible single-config loader."""
+    return load_configs_interactive(argv)[0]

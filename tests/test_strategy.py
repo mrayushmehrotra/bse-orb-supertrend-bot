@@ -100,7 +100,7 @@ class TestORBStrategy(unittest.TestCase):
         self.assertGreater(strat.realized_pnl, 0.0)
         self.assertTrue((self.log_dir / "trades.csv").exists())
 
-        ledger_path = self.log_dir / "paper_trades.json"
+        ledger_path = self.log_dir / "paper_bse_trades.json"
         self.assertTrue(ledger_path.exists())
         ledger_data = json.loads(ledger_path.read_text(encoding="utf-8"))
         self.assertEqual(ledger_data["starting_capital_inr"], 10000.0)
@@ -128,6 +128,75 @@ class TestORBStrategy(unittest.TestCase):
         sq_time = session.replace(hour=15, minute=15)
         squared_off = strat.check_square_off(sq_time, ref_price=95.0)
         self.assertTrue(squared_off)
+        self.assertIsNone(strat.position)
+
+    def test_adanipower_30m_orb_filters_and_5x_sizing(self) -> None:
+        session = datetime(2026, 12, 24, 9, 45, tzinfo=IST)
+        candles = _make_session_candles(session)[:20]  # 20 warmup candles
+        # 30m ORB: 09:15..09:40 (6 candles) between 100.0 and 102.0 -> OR% = 2.0% (<= 2.5%)
+        today_open = session.replace(hour=9, minute=15, second=0, microsecond=0)
+        for i in range(6):
+            ts = int((today_open + timedelta(minutes=5 * i)).timestamp())
+            candles.append(Candle(ts=ts, open=100.5, high=102.0, low=100.0, close=101.0))
+
+        adani_inst = InstrumentInfo(exchange="NSE", security_id="17388", trading_symbol="ADANIPOWER")
+        adani_cfg = BotConfig(
+            mode="paper",
+            access_token="dummy",
+            symbol="ADANIPOWER",
+            qty=None,
+            capital_inr=7_000.0,
+            leverage=5.0,
+            product="INTRADAY",
+            direction="BOTH",
+            orb_minutes=30,
+            entry_cutoff_time="12:30",
+            max_or_pct=2.5,
+            log_dir=self.log_dir,
+        )
+        strat = ORBSupertrendStrategy(adani_cfg, adani_inst, self.broker)
+
+        # Breakout after 12:30 cutoff (12:35) must be ignored
+        t_1235 = int(session.replace(hour=12, minute=35).timestamp())
+        candles_late = list(candles) + [Candle(ts=t_1235, open=101.5, high=104.0, low=101.0, close=103.5)]
+        strat.on_candles(candles_late, now_ist=session.replace(hour=12, minute=41))
+        self.assertIsNone(strat.position)
+
+        # Fresh strategy: breakout before 12:30 (09:45) at 103.0 -> qty = (7000*5)//103 = 339
+        strat2 = ORBSupertrendStrategy(adani_cfg, adani_inst, self.broker)
+        t_0945 = int(session.replace(hour=9, minute=45).timestamp())
+        candles_early = list(candles) + [Candle(ts=t_0945, open=101.5, high=103.5, low=101.0, close=103.0)]
+        strat2.on_candles(candles_early, now_ist=session.replace(hour=9, minute=51))
+        self.assertIsNotNone(strat2.position)
+        assert strat2.position is not None
+        self.assertEqual(strat2.position.qty, 339)
+
+    def test_or_max_pct_filter_skips_overextended_range(self) -> None:
+        session = datetime(2026, 12, 24, 9, 45, tzinfo=IST)
+        candles = _make_session_candles(session)[:20]
+        # 30m ORB: 100.0 to 104.0 -> OR% = 4.0% (> 2.5%)
+        today_open = session.replace(hour=9, minute=15, second=0, microsecond=0)
+        for i in range(6):
+            ts = int((today_open + timedelta(minutes=5 * i)).timestamp())
+            candles.append(Candle(ts=ts, open=101.0, high=104.0, low=100.0, close=102.0))
+
+        adani_inst = InstrumentInfo(exchange="NSE", security_id="17388", trading_symbol="ADANIPOWER")
+        adani_cfg = BotConfig(
+            mode="paper",
+            access_token="dummy",
+            symbol="ADANIPOWER",
+            capital_inr=7_000.0,
+            leverage=5.0,
+            orb_minutes=30,
+            entry_cutoff_time="12:30",
+            max_or_pct=2.5,
+            log_dir=self.log_dir,
+        )
+        strat = ORBSupertrendStrategy(adani_cfg, adani_inst, self.broker)
+        t_0945 = int(session.replace(hour=9, minute=45).timestamp())
+        candles.append(Candle(ts=t_0945, open=103.5, high=106.0, low=103.0, close=105.5))
+        strat.on_candles(candles, now_ist=session.replace(hour=9, minute=51))
+        self.assertTrue(strat.orb_filtered_out)
         self.assertIsNone(strat.position)
 
 

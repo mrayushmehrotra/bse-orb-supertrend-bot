@@ -1,9 +1,10 @@
-"""60m ORB (5m timeframe) + Supertrend(10, 3) trailing stop strategy."""
+"""ORB (5m timeframe) + Supertrend(10, 3) trailing stop strategy with cutoff & OR% filters."""
 
 from __future__ import annotations
 
 import logging
 import signal
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -33,11 +34,16 @@ class Position:
 
 @dataclass(frozen=True)
 class ORBLevels:
-    """60-minute Opening Range Breakout levels."""
+    """Opening Range Breakout levels."""
 
     high: float
     low: float
     candle_count: int
+
+    @property
+    def range_pct(self) -> float:
+        """Opening range width as a percentage of OR low."""
+        return ((self.high - self.low) / self.low) * 100.0 if self.low > 0 else 0.0
 
 
 def compute_orb_levels(
@@ -63,7 +69,7 @@ def compute_orb_levels(
 
 
 class ORBSupertrendStrategy:
-    """Stateful 60m ORB + 5m Supertrend(10, 3) trailing stop strategy."""
+    """Stateful ORB + 5m Supertrend(10, 3) trailing stop strategy."""
 
     def __init__(
         self,
@@ -78,11 +84,13 @@ class ORBSupertrendStrategy:
         self.ledger = ledger or TradeLedger(
             log_dir=config.log_dir,
             mode=config.mode,
+            symbol=config.symbol,
             starting_capital_inr=config.capital_inr,
         )
 
         self.position: Position | None = None
         self.orb_levels: ORBLevels | None = None
+        self.orb_filtered_out: bool = False
         self.last_processed_ts: int = 0
         self.trades_today: int = 0
         self.realized_pnl: float = 0.0
@@ -94,18 +102,27 @@ class ORBSupertrendStrategy:
     def _can_enter_short(self) -> bool:
         return self.config.product == "INTRADAY" and self.config.direction in ("BOTH", "SHORT_ONLY")
 
+    def _is_before_entry_cutoff(self, candle_ts: int, session_date: datetime) -> bool:
+        if not self.config.entry_cutoff_time:
+            return True
+        hh, mm = (int(x) for x in self.config.entry_cutoff_time.split(":"))
+        cutoff_dt = session_date.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        return candle_ts < int(cutoff_dt.timestamp())
+
     def _calculate_order_qty(self, ref_price: float) -> int:
         if self.config.qty is not None and self.config.qty > 0:
             return self.config.qty
         available_capital = max(0.0, self.ledger.current_capital_inr)
+        buying_power = available_capital * max(1.0, self.config.leverage)
         if ref_price <= 0:
             return 1
-        qty = int(available_capital // ref_price)
+        qty = int(buying_power // ref_price)
         if qty < 1:
             logger.warning(
-                "Price %.2f exceeds available capital %.2f; defaulting qty to 1.",
+                "[%s] Price %.2f exceeds buying power %.2f; defaulting qty to 1.",
+                self.instrument.trading_symbol,
                 ref_price,
-                available_capital,
+                buying_power,
             )
             return 1
         return qty
@@ -154,7 +171,7 @@ class ORBSupertrendStrategy:
             if pos.side == "LONG"
             else (pos.entry_price - res.fill_price) * pos.qty
         )
-        capital_used = pos.entry_price * pos.qty
+        capital_used = (pos.entry_price * pos.qty) / max(1.0, self.config.leverage)
         pnl_pct = (pnl / capital_used) * 100.0 if capital_used > 0 else 0.0
         self.realized_pnl += pnl
 
@@ -177,7 +194,7 @@ class ORBSupertrendStrategy:
         self.ledger.record_completed_trade(completed)
         logger.info(
             "TRADE COMPLETED [%s] | %s %s qty=%d | Entry=%.2f -> Exit=%.2f | "
-            "TradePnL=INR %.2f (%.2f%%) | Account Capital=INR %.2f | Saved to %s",
+            "TradePnL=INR %.2f (%.2f%% on margin) | Account Capital=INR %.2f | Saved to %s",
             self.config.mode.upper(),
             pos.side,
             self.instrument.trading_symbol,
@@ -206,7 +223,7 @@ class ORBSupertrendStrategy:
             qty=qty,
             product=self.config.product,
             ref_price=candle.close,
-            reason=f"60m ORB {side} breakout (close={candle.close:.2f})",
+            reason=f"{self.config.orb_minutes}m ORB {side} breakout (close={candle.close:.2f})",
         )
         trade_id = f"TRD-{uuid.uuid4().hex[:8].upper()}"
         self.position = Position(
@@ -220,13 +237,15 @@ class ORBSupertrendStrategy:
         )
         self.trades_today += 1
         self._sync_open_position_ledger(res.fill_price)
+        margin_used = (res.fill_price * qty) / max(1.0, self.config.leverage)
         logger.info(
-            "Opened %s %s:%s qty=%d (Capital used=INR %.2f) @ %.2f | Initial Trailing SL=%.2f (ST(10,3)=%.2f dir=%d)",
+            "Opened %s %s:%s qty=%d (Margin=INR %.2f, %gx) @ %.2f | Initial Trailing SL=%.2f (ST(10,3)=%.2f dir=%d)",
             side,
             self.instrument.exchange,
             self.instrument.trading_symbol,
             qty,
-            res.fill_price * qty,
+            margin_used,
+            self.config.leverage,
             res.fill_price,
             init_sl,
             st.supertrend,
@@ -258,7 +277,7 @@ class ORBSupertrendStrategy:
         return False
 
     def on_candles(self, candles: Sequence[Candle], now_ist: datetime) -> None:
-        """Process closed 5m candles, compute 60m ORB, and manage Supertrend trailing SL."""
+        """Process closed 5m candles, compute ORB, apply OR%/cutoff filters, and trail Supertrend."""
         tf_sec = self.config.timeframe_minutes * 60
         now_ts = int(now_ist.timestamp())
         closed_candles = [c for c in candles if (c.ts + tf_sec) <= now_ts]
@@ -279,14 +298,34 @@ class ORBSupertrendStrategy:
             )
             if self.orb_levels is None:
                 return
-            logger.info(
-                "60m ORB Ready [%s:%s] | High=%.2f | Low=%.2f | Candles=%d",
-                self.instrument.exchange,
-                self.instrument.trading_symbol,
-                self.orb_levels.high,
-                self.orb_levels.low,
-                self.orb_levels.candle_count,
-            )
+
+            or_pct = self.orb_levels.range_pct
+            if or_pct < self.config.min_or_pct or (
+                self.config.max_or_pct is not None and or_pct > self.config.max_or_pct
+            ):
+                self.orb_filtered_out = True
+                logger.info(
+                    "%dm ORB Filtered Out [%s:%s] | High=%.2f Low=%.2f (OR%%=%.2f%% outside [%.2f%%, %s])",
+                    self.config.orb_minutes,
+                    self.instrument.exchange,
+                    self.instrument.trading_symbol,
+                    self.orb_levels.high,
+                    self.orb_levels.low,
+                    or_pct,
+                    self.config.min_or_pct,
+                    f"{self.config.max_or_pct:.2f}%" if self.config.max_or_pct is not None else "inf",
+                )
+            else:
+                logger.info(
+                    "%dm ORB Ready [%s:%s] | High=%.2f | Low=%.2f | OR%%=%.2f%% | Candles=%d",
+                    self.config.orb_minutes,
+                    self.instrument.exchange,
+                    self.instrument.trading_symbol,
+                    self.orb_levels.high,
+                    self.orb_levels.low,
+                    or_pct,
+                    self.orb_levels.candle_count,
+                )
 
         st_points = compute_supertrend(
             closed_candles,
@@ -311,7 +350,8 @@ class ORBSupertrendStrategy:
                         self.position.trailing_sl = st.supertrend
                         self._sync_open_position_ledger(candle.close)
                         logger.info(
-                            "Trailed LONG SL -> %.2f (5m close=%.2f, ST=%.2f)",
+                            "[%s] Trailed LONG SL -> %.2f (5m close=%.2f, ST=%.2f)",
+                            self.instrument.trading_symbol,
                             self.position.trailing_sl,
                             candle.close,
                             st.supertrend,
@@ -326,7 +366,8 @@ class ORBSupertrendStrategy:
                         self.position.trailing_sl = st.supertrend
                         self._sync_open_position_ledger(candle.close)
                         logger.info(
-                            "Trailed SHORT SL -> %.2f (5m close=%.2f, ST=%.2f)",
+                            "[%s] Trailed SHORT SL -> %.2f (5m close=%.2f, ST=%.2f)",
+                            self.instrument.trading_symbol,
                             self.position.trailing_sl,
                             candle.close,
                             st.supertrend,
@@ -337,11 +378,13 @@ class ORBSupertrendStrategy:
                             f"Supertrend(10,3) trailing exit (close={candle.close:.2f}, SL={self.position.trailing_sl:.2f}, ST_dir={st.direction})",
                         )
 
-            # 2. Check for new 60m ORB breakout entry if flat
+            # 2. Check for new ORB breakout entry if flat and filters pass
             if (
                 self.position is None
+                and not self.orb_filtered_out
                 and not self.squared_off_today
                 and self.trades_today < self.config.max_trades_per_day
+                and self._is_before_entry_cutoff(candle.ts, now_ist)
             ):
                 if candle.close > self.orb_levels.high and self._can_enter_long():
                     self._open_position("LONG", candle, st)
@@ -349,8 +392,13 @@ class ORBSupertrendStrategy:
                     self._open_position("SHORT", candle, st)
 
 
-def run_bot_loop(config: BotConfig, client: INDstocksClient, broker: Broker) -> None:
-    """Main polling loop for Termux / VPS execution."""
+def run_bot_loop(
+    config: BotConfig,
+    client: INDstocksClient,
+    broker: Broker,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Main polling loop for Termux / VPS execution (thread-safe via stop_event)."""
     instrument = client.resolve_instrument(
         config.symbol,
         explicit_security_id=config.security_id,
@@ -358,16 +406,19 @@ def run_bot_loop(config: BotConfig, client: INDstocksClient, broker: Broker) -> 
     ledger = TradeLedger(
         log_dir=config.log_dir,
         mode=config.mode,
+        symbol=config.symbol,
         starting_capital_inr=config.capital_inr,
     )
     logger.info(
-        "Resolved Instrument: %s:%s (security_id=%s, scrip_code=%s) | Mode=%s | Capital=INR %.2f | Product=%s",
+        "[%s:%s] Mode=%s | %dm ORB | Cutoff=%s | MaxOR%%=%s | Capital=INR %.2f (%gx) | Product=%s",
         instrument.exchange,
         instrument.trading_symbol,
-        instrument.security_id,
-        instrument.scrip_code,
         config.mode.upper(),
+        config.orb_minutes,
+        config.entry_cutoff_time or "None",
+        f"{config.max_or_pct:.2f}%" if config.max_or_pct is not None else "None",
         ledger.current_capital_inr,
+        config.leverage,
         config.product,
     )
 
@@ -377,32 +428,39 @@ def run_bot_loop(config: BotConfig, client: INDstocksClient, broker: Broker) -> 
         broker=broker,
         ledger=ledger,
     )
-    running = True
 
-    def _handle_stop(signum: int, _frame: object) -> None:
-        nonlocal running
-        logger.info("Received signal %d, shutting down gracefully...", signum)
-        running = False
+    if stop_event is None:
+        stop_event = threading.Event()
+        if threading.current_thread() is threading.main_thread():
+            def _handle_stop(signum: int, _frame: object) -> None:
+                logger.info("Received signal %d, shutting down gracefully...", signum)
+                stop_event.set()
 
-    signal.signal(signal.SIGINT, _handle_stop)
-    signal.signal(signal.SIGTERM, _handle_stop)
+            signal.signal(signal.SIGINT, _handle_stop)
+            signal.signal(signal.SIGTERM, _handle_stop)
 
-    logger.info("Bot started. Waiting for market data (09:15 - 15:30 IST)...")
+    logger.info("[%s] Bot started. Waiting for market data (09:15 - 15:30 IST)...", instrument.trading_symbol)
 
-    while running:
+    while not stop_event.is_set():
         now_ist = datetime.now(IST)
         market_open = now_ist.replace(hour=9, minute=15, second=0, microsecond=0)
         market_close = now_ist.replace(hour=15, minute=30, second=0, microsecond=0)
 
         if now_ist < market_open:
             wait_sec = min(60, max(1, int((market_open - now_ist).total_seconds())))
-            logger.info("Pre-market (%s IST). Sleeping %ds until 09:15 IST...", now_ist.strftime("%H:%M:%S"), wait_sec)
-            time.sleep(wait_sec)
+            logger.info(
+                "[%s] Pre-market (%s IST). Sleeping %ds until 09:15 IST...",
+                instrument.trading_symbol,
+                now_ist.strftime("%H:%M:%S"),
+                wait_sec,
+            )
+            stop_event.wait(wait_sec)
             continue
 
         if now_ist > market_close:
             logger.info(
-                "Market closed (%s IST). Session Trades=%d | Session PnL=INR %.2f | Ledger=%s",
+                "[%s] Market closed (%s IST). Session Trades=%d | Session PnL=INR %.2f | Ledger=%s",
+                instrument.trading_symbol,
                 now_ist.strftime("%H:%M:%S"),
                 strategy.trades_today,
                 strategy.realized_pnl,
@@ -433,13 +491,14 @@ def run_bot_loop(config: BotConfig, client: INDstocksClient, broker: Broker) -> 
                     strategy.on_candles(candles, now_ist)
 
         except Exception as exc:
-            logger.error("Loop error: %s", exc)
+            logger.error("[%s] Loop error: %s", instrument.trading_symbol, exc)
 
-        time.sleep(config.poll_interval_sec)
+        stop_event.wait(config.poll_interval_sec)
 
     if strategy.position is not None:
         logger.warning(
-            "Bot exiting with OPEN %s position (qty=%d, entry=%.2f, trailing_sl=%.2f)!",
+            "[%s] Bot exiting with OPEN %s position (qty=%d, entry=%.2f, trailing_sl=%.2f)!",
+            instrument.trading_symbol,
             strategy.position.side,
             strategy.position.qty,
             strategy.position.entry_price,
