@@ -38,7 +38,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ny-open", default="09:30", help="NY session start HH:MM EST (09:30 = 8:00 PM IST)")
     parser.add_argument("--orbs", default="30,60", help="Comma-separated ORB minutes to trade (default: 30,60)")
     parser.add_argument("--margin-asset", default="INR", choices=["INR", "USDT"], help="Shark wallet margin asset (default: INR)")
-    parser.add_argument("--margin-usdt", type=float, default=1.0, help="Margin per trade in USDT (~100 INR)")
+    parser.add_argument("--margin-usdt", type=float, default=2.0, help="Margin per trade in USDT (~200 INR)")
     parser.add_argument("--leverage", type=float, default=10.0, help="Leverage multiplier (default: 10)")
     parser.add_argument("--poll-sec", type=int, default=5, help="Polling interval in seconds (default: 5)")
     return parser.parse_args(argv)

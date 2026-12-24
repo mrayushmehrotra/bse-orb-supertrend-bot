@@ -48,8 +48,8 @@ class USStockConfig:
     ny_open_time: str = "09:30"  # "09:30" EST = 20:00 IST (8:00 PM IST)
     orb_minutes_list: tuple[int, ...] = (30, 60)  # Trade BOTH 30m (8:00-8:30 PM IST) and 60m (8:00-9:00 PM IST)
     rr_ratio: float = 1.0  # 1:1 R
-    margin_usdt_per_trade: float = 1.0  # ~100 INR
-    leverage: float = 10.0  # 10x leverage -> ~10 USDT (~1,000 INR) notional
+    margin_usdt_per_trade: float = 2.0  # ~200 INR per trade (for 1,000 INR wallet across 5 pairs)
+    leverage: float = 10.0  # 10x leverage -> ~20 USDT (~2,000 INR) notional
     lot_step: float = 0.01  # Shark US stocks quantityPrecision=2
     min_qty: float = 0.01
     margin_asset: str = "INR"
