@@ -147,27 +147,40 @@ class INDstocksClient:
         cache_file.write_text(csv_text, encoding="utf-8")
         return csv_text
 
-    def resolve_bse_instrument(
+    def resolve_instrument(
         self,
         symbol_or_id: str,
         explicit_security_id: str | None = None,
+        preferred_exchange: str | None = None,
     ) -> InstrumentInfo:
-        """Resolve a BSE stock symbol (e.g. RELIANCE) or security_id (e.g. 500325)."""
-        target = symbol_or_id.strip().upper()
+        """Resolve an equity symbol (e.g. BSE, RELIANCE) or security_id across NSE/BSE.
+
+        Supports optional exchange prefix like 'NSE:BSE' or 'BSE:500325'.
+        """
+        raw = symbol_or_id.strip().upper()
+        if ":" in raw:
+            exch_prefix, target = raw.split(":", 1)
+            preferred_exchange = exch_prefix.strip()
+        else:
+            target = raw
+
         if explicit_security_id:
             return InstrumentInfo(
-                exchange="BSE",
+                exchange=preferred_exchange or "BSE",
                 security_id=explicit_security_id.strip(),
                 trading_symbol=target,
             )
 
+        matches: list[InstrumentInfo] = []
         try:
             csv_text = self.fetch_instruments_csv(source="equity")
             reader = csv.DictReader(io.StringIO(csv_text))
             for row in reader:
                 norm = {k.strip().upper(): (v or "").strip() for k, v in row.items() if k}
                 exch = norm.get("EXCHANGE", "").upper()
-                if exch != "BSE":
+                if exch not in ("NSE", "BSE"):
+                    continue
+                if preferred_exchange and exch != preferred_exchange:
                     continue
 
                 sec_id = (
@@ -185,21 +198,43 @@ class INDstocksClient:
                 ).upper()
 
                 if target == sec_id or target == tsym or tsym.startswith(f"{target}-"):
-                    return InstrumentInfo(
-                        exchange="BSE",
-                        security_id=sec_id,
-                        trading_symbol=tsym or target,
+                    matches.append(
+                        InstrumentInfo(
+                            exchange=exch,
+                            security_id=sec_id,
+                            trading_symbol=tsym or target,
+                        )
                     )
         except Exception as exc:
             logger.warning("Instrument CSV lookup failed (%s); checking numeric fallback.", exc)
 
+        if matches:
+            # Prefer exact symbol match on NSE first (e.g. 'BSE' Ltd. is listed on NSE), then BSE
+            for exch_pref in ([preferred_exchange] if preferred_exchange else ["NSE", "BSE"]):
+                for m in matches:
+                    if m.exchange == exch_pref and m.trading_symbol == target:
+                        return m
+            return matches[0]
+
         if target.isdigit():
-            return InstrumentInfo(exchange="BSE", security_id=target, trading_symbol=target)
+            return InstrumentInfo(
+                exchange=preferred_exchange or "BSE",
+                security_id=target,
+                trading_symbol=target,
+            )
 
         raise INDstocksAPIError(
-            f"Could not find BSE equity instrument for '{symbol_or_id}'. "
-            "Pass --security-id explicitly (e.g. 500325 for RELIANCE on BSE)."
+            f"Could not find equity instrument for '{symbol_or_id}'. "
+            "Pass --security-id explicitly or prefix with NSE:/BSE: (e.g. NSE:BSE)."
         )
+
+    def resolve_bse_instrument(
+        self,
+        symbol_or_id: str,
+        explicit_security_id: str | None = None,
+    ) -> InstrumentInfo:
+        """Backward-compatible wrapper for resolve_instrument."""
+        return self.resolve_instrument(symbol_or_id, explicit_security_id=explicit_security_id)
 
     def get_historical_candles(
         self,
@@ -304,21 +339,22 @@ class INDstocksClient:
                             return float(val[key])
         raise INDstocksAPIError(f"Could not parse LTP for {scrip_code} from: {payload}")
 
-    def place_bse_order(
+    def place_order(
         self,
         *,
         security_id: str,
         txn_type: str,
         qty: int,
         product: str,
+        exchange: str = "BSE",
         order_type: str = "MARKET",
         limit_price: float | None = None,
         algo_id: str = "9999999999999999",
     ) -> dict[str, Any]:
-        """Place a BSE equity order via POST /order."""
+        """Place an equity order via POST /order."""
         body: dict[str, Any] = {
             "txn_type": txn_type,
-            "exchange": "BSE",
+            "exchange": exchange,
             "segment": "EQUITY",
             "product": product,
             "order_type": order_type,

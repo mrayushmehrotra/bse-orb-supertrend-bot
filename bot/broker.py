@@ -1,14 +1,15 @@
-"""Broker execution adapters for Paper (simulated) and Live (INDstocks) modes."""
+"""Broker execution adapters and JSON/CSV trade ledger for Paper and Live modes."""
 
 from __future__ import annotations
 
 import csv
+import json
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from bot.indstocks_api import IST, INDstocksClient, InstrumentInfo
 
@@ -23,12 +24,108 @@ class OrderResult:
     mode: str
     txn_type: str
     symbol: str
+    exchange: str
     security_id: str
     qty: int
     fill_price: float
     product: str
     reason: str
     timestamp_ist: str
+
+
+@dataclass(frozen=True)
+class CompletedTrade:
+    """Full round-trip trade record stored in JSON."""
+
+    trade_id: str
+    mode: str
+    symbol: str
+    exchange: str
+    side: str
+    qty: int
+    entry_price: float
+    entry_time_ist: str
+    exit_price: float
+    exit_time_ist: str
+    capital_used: float
+    pnl: float
+    pnl_pct: float
+    exit_reason: str
+
+
+class TradeLedger:
+    """Persists full trade history and PnL summary to logs/<mode>_trades.json."""
+
+    def __init__(
+        self,
+        log_dir: Path,
+        mode: str,
+        starting_capital_inr: float = 10_000.0,
+    ) -> None:
+        self.log_dir = log_dir
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.mode = mode.upper()
+        self.json_path = self.log_dir / f"{mode.lower()}_trades.json"
+        self.starting_capital_inr = float(starting_capital_inr)
+        self.trades: list[dict[str, Any]] = []
+        self.open_position: dict[str, Any] | None = None
+        self._load()
+
+    def _load(self) -> None:
+        if not self.json_path.exists():
+            self._save()
+            return
+        try:
+            data = json.loads(self.json_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self.starting_capital_inr = float(
+                    data.get("starting_capital_inr", self.starting_capital_inr)
+                )
+                if isinstance(data.get("trades"), list):
+                    self.trades = data["trades"]
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    @property
+    def total_realized_pnl(self) -> float:
+        return round(sum(float(t.get("pnl", 0.0)) for t in self.trades), 2)
+
+    @property
+    def current_capital_inr(self) -> float:
+        return round(self.starting_capital_inr + self.total_realized_pnl, 2)
+
+    def set_open_position(self, position_snapshot: dict[str, Any] | None) -> None:
+        self.open_position = position_snapshot
+        self._save()
+
+    def record_completed_trade(self, trade: CompletedTrade) -> None:
+        self.trades.append(asdict(trade))
+        self.open_position = None
+        self._save()
+
+    def _save(self) -> None:
+        total_pnl = self.total_realized_pnl
+        wins = sum(1 for t in self.trades if float(t.get("pnl", 0.0)) > 0)
+        losses = sum(1 for t in self.trades if float(t.get("pnl", 0.0)) < 0)
+        ret_pct = (
+            round((total_pnl / self.starting_capital_inr) * 100.0, 2)
+            if self.starting_capital_inr > 0
+            else 0.0
+        )
+        payload = {
+            "mode": self.mode,
+            "starting_capital_inr": round(self.starting_capital_inr, 2),
+            "current_capital_inr": self.current_capital_inr,
+            "total_realized_pnl": total_pnl,
+            "total_return_pct": ret_pct,
+            "total_trades": len(self.trades),
+            "winning_trades": wins,
+            "losing_trades": losses,
+            "last_updated_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+            "open_position": self.open_position,
+            "trades": self.trades,
+        }
+        self.json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 class Broker(Protocol):
@@ -47,7 +144,7 @@ class Broker(Protocol):
 
 
 class _TradeJournalMixin:
-    """Appends executed trades to logs/trades.csv."""
+    """Appends executed order legs to logs/trades.csv."""
 
     def __init__(self, log_dir: Path) -> None:
         self.log_dir = log_dir
@@ -61,6 +158,7 @@ class _TradeJournalMixin:
                         "timestamp_ist",
                         "mode",
                         "order_id",
+                        "exchange",
                         "symbol",
                         "security_id",
                         "txn_type",
@@ -79,6 +177,7 @@ class _TradeJournalMixin:
                     res.timestamp_ist,
                     res.mode,
                     res.order_id,
+                    res.exchange,
                     res.symbol,
                     res.security_id,
                     res.txn_type,
@@ -118,6 +217,7 @@ class PaperBroker(_TradeJournalMixin):
             mode="PAPER",
             txn_type=txn_type,
             symbol=instrument.trading_symbol,
+            exchange=instrument.exchange,
             security_id=instrument.security_id,
             qty=qty,
             fill_price=fill_price,
@@ -127,9 +227,10 @@ class PaperBroker(_TradeJournalMixin):
         )
         self.record_trade(res)
         logger.info(
-            "[PAPER] %s %d %s @ %.2f | order_id=%s | %s",
+            "[PAPER] %s %d %s:%s @ %.2f | order_id=%s | %s",
             txn_type,
             qty,
+            instrument.exchange,
             instrument.trading_symbol,
             fill_price,
             res.order_id,
@@ -139,7 +240,7 @@ class PaperBroker(_TradeJournalMixin):
 
 
 class LiveBroker(_TradeJournalMixin):
-    """Real BSE order execution via INDstocks POST /order."""
+    """Real equity order execution via INDstocks POST /order."""
 
     def __init__(
         self,
@@ -161,11 +262,12 @@ class LiveBroker(_TradeJournalMixin):
         ref_price: float,
         reason: str,
     ) -> OrderResult:
-        resp = self.client.place_bse_order(
+        resp = self.client.place_order(
             security_id=instrument.security_id,
             txn_type=txn_type,
             qty=qty,
             product=product,
+            exchange=instrument.exchange,
             order_type="MARKET",
             algo_id=self.algo_id,
         )
@@ -186,6 +288,7 @@ class LiveBroker(_TradeJournalMixin):
             mode="LIVE",
             txn_type=txn_type,
             symbol=instrument.trading_symbol,
+            exchange=instrument.exchange,
             security_id=instrument.security_id,
             qty=qty,
             fill_price=fill_price,
@@ -195,9 +298,10 @@ class LiveBroker(_TradeJournalMixin):
         )
         self.record_trade(res)
         logger.info(
-            "[LIVE] %s %d %s @ ~%.2f | order_id=%s | %s",
+            "[LIVE] %s %d %s:%s @ ~%.2f | order_id=%s | %s",
             txn_type,
             qty,
+            instrument.exchange,
             instrument.trading_symbol,
             fill_price,
             order_id,
