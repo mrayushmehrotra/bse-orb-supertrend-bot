@@ -28,4 +28,4 @@ else
   pip3 install --quiet --user -r requirements.txt
 fi
 
-exec "$PYTHON_BIN" xau_bot.py "$@"
+exec "$PYTHON_BIN" us_stocks_bot.py "$@"

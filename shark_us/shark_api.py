@@ -1,4 +1,4 @@
-"""Shark Exchange REST API client for XAUUSDT market data and futures execution."""
+"""Shark Exchange REST API client for US Stock USDT perpetuals."""
 
 from __future__ import annotations
 
@@ -113,7 +113,7 @@ class SharkClient:
 
     def get_klines(
         self,
-        pair: str = "XAUUSDT",
+        pair: str,
         interval: str = "5m",
         limit: int = 250,
     ) -> list[Candle]:
@@ -177,7 +177,7 @@ class SharkClient:
         stop_price: float,
         margin_asset: str = "USDT",
     ) -> dict[str, Any]:
-        """Place a STOP_MARKET protective SL order via POST /v1/order/place-order."""
+        """Place a STOP_MARKET SL order via POST /v1/order/place-order."""
         return self._signed_request(
             "POST",
             "/v1/order/place-order",
@@ -193,14 +193,31 @@ class SharkClient:
             },
         )
 
-    def cancel_order(self, *, pair: str, order_id: str) -> dict[str, Any]:
-        """Cancel an existing working order via DELETE /v1/order/delete-order."""
+    def place_take_profit_order(
+        self,
+        *,
+        pair: str,
+        side: str,
+        quantity: float,
+        tp_price: float,
+        margin_asset: str = "USDT",
+    ) -> dict[str, Any]:
+        """Place a reduce-only LIMIT take-profit order via POST /v1/order/place-order."""
         return self._signed_request(
-            "DELETE",
-            "/v1/order/delete-order",
-            {"symbol": pair, "orderId": order_id},
+            "POST",
+            "/v1/order/place-order",
+            {
+                "symbol": pair,
+                "side": side,
+                "type": "LIMIT",
+                "quantity": quantity,
+                "price": round(tp_price, 2),
+                "reduceOnly": True,
+                "marginAsset": margin_asset,
+                "placeType": "ORDER_FORM",
+            },
         )
 
-    def get_open_orders(self, pair: str = "XAUUSDT") -> Any:
+    def get_open_orders(self, pair: str) -> Any:
         """Fetch active open orders via GET /v1/order/open-orders."""
         return self._signed_request("GET", "/v1/order/open-orders", {"symbol": pair})
