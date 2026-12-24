@@ -13,10 +13,12 @@ from typing import Literal
 ModeType = Literal["paper", "live"]
 ProductType = Literal["INTRADAY", "CNC"]
 DirectionType = Literal["BOTH", "LONG_ONLY", "SHORT_ONLY"]
+InitialSLType = Literal["supertrend", "or_midpoint"]
 
 CREDS_FILE = Path.home() / ".orb_bot_creds.json"
 DEFAULT_PAPER_CAPITAL_INR = 10_000.0
 DEFAULT_STOCK_SYMBOL = "BSE"
+DEFAULT_BSE_LIVE_MIN_WALLET = 17_000.0  # 7k reserved for ADANIPOWER + 10k left for BSE
 
 
 @dataclass
@@ -36,6 +38,7 @@ class BotConfig:
     timeframe_minutes: int = 5
     supertrend_period: int = 10
     supertrend_multiplier: float = 3.0
+    initial_sl_mode: InitialSLType = "supertrend"
     entry_cutoff_time: str | None = None
     min_or_pct: float = 0.0
     max_or_pct: float | None = None
@@ -45,6 +48,8 @@ class BotConfig:
     base_url: str = "https://api.indstocks.com"
     algo_id: str = "9999999999999999"
     log_dir: Path = Path("logs")
+    auto_wallet_mode: bool = False
+    bse_live_min_wallet: float = DEFAULT_BSE_LIVE_MIN_WALLET
 
 
 def _load_saved_token() -> str | None:
@@ -146,6 +151,7 @@ def build_adanipower_live_preset(access_token: str, *, mode: ModeType = "live") 
         timeframe_minutes=5,
         supertrend_period=10,
         supertrend_multiplier=3.0,
+        initial_sl_mode="supertrend",
         entry_cutoff_time="12:30",
         min_or_pct=0.0,
         max_or_pct=2.5,
@@ -154,24 +160,41 @@ def build_adanipower_live_preset(access_token: str, *, mode: ModeType = "live") 
     )
 
 
-def build_bse_paper_preset(access_token: str) -> BotConfig:
-    """BSE 60m ORB + 5m Supertrend(10,3) | 10k INR Paper mode."""
+def build_bse_preset(
+    access_token: str,
+    *,
+    mode: ModeType = "paper",
+    auto_wallet_mode: bool = False,
+    bse_live_min_wallet: float = DEFAULT_BSE_LIVE_MIN_WALLET,
+) -> BotConfig:
+    """BSE 60m ORB + 5m Supertrend(10,3) | OR 0.5%-3.0% | 13:30 cutoff | OR Mid SL | 10k @ 5x MIS."""
     return BotConfig(
-        mode="paper",
+        mode=mode,
         access_token=access_token,
         symbol="BSE",
         qty=None,
         capital_inr=DEFAULT_PAPER_CAPITAL_INR,
-        leverage=1.0,
+        leverage=5.0,
         product="INTRADAY",
         direction="BOTH",
         orb_minutes=60,
         timeframe_minutes=5,
         supertrend_period=10,
         supertrend_multiplier=3.0,
-        max_trades_per_day=2,
+        initial_sl_mode="or_midpoint",
+        entry_cutoff_time="13:30",
+        min_or_pct=0.5,
+        max_or_pct=3.0,
+        max_trades_per_day=1,
         square_off_time="15:15",
+        auto_wallet_mode=auto_wallet_mode,
+        bse_live_min_wallet=bse_live_min_wallet,
     )
+
+
+# Backward-compatible alias
+def build_bse_paper_preset(access_token: str) -> BotConfig:
+    return build_bse_preset(access_token, mode="paper")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -182,9 +205,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--mode",
         choices=["paper", "live", "dual"],
-        help="Trading mode: paper, live, or dual (BSE paper + ADANIPOWER live simultaneously)",
+        help="Trading mode: paper, live, or dual (ADANIPOWER live + BSE wallet-aware live/paper)",
     )
-    parser.add_argument("--dual", action="store_true", help="Run BSE Paper + ADANIPOWER Live simultaneously")
+    parser.add_argument("--dual", action="store_true", help="Run ADANIPOWER Live + BSE (Live if wallet allows, else Paper)")
+    parser.add_argument(
+        "--bse-live-min-wallet",
+        type=float,
+        default=DEFAULT_BSE_LIVE_MIN_WALLET,
+        help=f"Minimum wallet INR in dual mode to also run BSE Live (default: {DEFAULT_BSE_LIVE_MIN_WALLET:.0f})",
+    )
     parser.add_argument("--symbol", help=f"Stock symbol or security ID (default: {DEFAULT_STOCK_SYMBOL})")
     parser.add_argument("--security-id", help="Explicit security_id (skips symbol lookup)")
     parser.add_argument("--qty", type=int, help="Fixed order quantity (optional; auto-sizes from capital*leverage)")
@@ -196,9 +225,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--leverage", type=float, default=1.0, help="Intraday leverage multiplier (e.g. 5.0 for 5x MIS)")
     parser.add_argument("--orb-minutes", type=int, default=60, help="Opening range duration in minutes (e.g. 30 or 60)")
-    parser.add_argument("--entry-cutoff", default=None, help="Cutoff IST HH:MM for new entries (e.g. 12:30)")
+    parser.add_argument(
+        "--initial-sl",
+        choices=["supertrend", "or_midpoint"],
+        default="supertrend",
+        help="Initial SL mode: supertrend or or_midpoint (default: supertrend)",
+    )
+    parser.add_argument("--entry-cutoff", default=None, help="Cutoff IST HH:MM for new entries (e.g. 12:30 or 13:30)")
     parser.add_argument("--min-or-pct", type=float, default=0.0, help="Minimum OR range %% filter (default: 0.0)")
-    parser.add_argument("--max-or-pct", type=float, default=None, help="Maximum OR range %% filter (e.g. 2.5)")
+    parser.add_argument("--max-or-pct", type=float, default=None, help="Maximum OR range %% filter (e.g. 2.5 or 3.0)")
     parser.add_argument("--product", choices=["INTRADAY", "CNC"], default="INTRADAY", help="Product type")
     parser.add_argument(
         "--direction",
@@ -223,21 +258,27 @@ def load_configs_interactive(argv: list[str] | None = None) -> list[BotConfig]:
 
     if selected_mode == "dual":
         access_token = _prompt_token(force_prompt=args.prompt_creds)
-        bse_cfg = build_bse_paper_preset(access_token)
         adani_cfg = build_adanipower_live_preset(access_token, mode="live")
+        bse_cfg = build_bse_preset(
+            access_token,
+            mode="paper",
+            auto_wallet_mode=True,
+            bse_live_min_wallet=max(0.0, float(args.bse_live_min_wallet)),
+        )
         print(
             "\n[DUAL MODE]\n"
-            "  1) PAPER: BSE (60m ORB | 5m ST(10,3) | INR 10,000 | 1x)\n"
-            "  2) LIVE : ADANIPOWER (30m ORB | 5m ST(10,3) | Cutoff 12:30 | OR<=2.5% | INR 7,000 @ 5x MIS)\n"
+            "  1) ADANIPOWER (LIVE) : 30m ORB | Cutoff 12:30 | OR<=2.5% | ST(10,3) | INR 7,000 @ 5x MIS\n"
+            f"  2) BSE (WALLET-AUTO) : 60m ORB | Cutoff 13:30 | OR 0.5%-3.0% | OR Mid SL + ST(10,3) | INR 10,000 @ 5x MIS\n"
+            f"     -> Runs LIVE if wallet >= INR {bse_cfg.bse_live_min_wallet:,.0f}, otherwise runs PAPER automatically.\n"
         )
         confirm = _prompt_choice(
-            "LIVE WARNING: Real orders will be placed for ADANIPOWER while BSE runs in Paper mode. Continue?",
+            "LIVE WARNING: Real orders will be placed for ADANIPOWER (and BSE if wallet has funds). Continue?",
             ["yes", "no"],
             "no",
         )
         if confirm != "yes":
             raise SystemExit("Aborted by user.")
-        return [bse_cfg, adani_cfg]
+        return [adani_cfg, bse_cfg]
 
     symbol = (args.symbol or "").strip().upper()
     if not symbol:
@@ -246,23 +287,37 @@ def load_configs_interactive(argv: list[str] | None = None) -> list[BotConfig]:
 
     access_token = _prompt_token(force_prompt=args.prompt_creds)
 
-    if symbol == "ADANIPOWER" and args.orb_minutes == 60 and args.entry_cutoff is None and args.max_or_pct is None:
-        use_preset = _prompt_choice(
-            "Use optimized ADANIPOWER preset (30m ORB, 12:30 cutoff, OR<=2.5%, INR 7,000 @ 5x MIS)?",
-            ["yes", "no"],
-            "yes",
+    if symbol == "BSE" and args.entry_cutoff is None and args.max_or_pct is None and args.initial_sl == "supertrend":
+        cfg = build_bse_preset(access_token, mode=selected_mode)  # type: ignore[arg-type]
+        print(
+            f"\n[{selected_mode.upper()} Mode] BSE Strategy: 60m ORB | OR 0.5%-3.0% | "
+            f"Cutoff 13:30 | OR Mid SL + ST(10,3) | INR 10,000 @ 5x MIS\n"
         )
-        if use_preset == "yes":
-            cfg = build_adanipower_live_preset(access_token, mode=selected_mode)  # type: ignore[arg-type]
-            if selected_mode == "live":
-                confirm = _prompt_choice(
-                    f"LIVE MODE WARNING: Real orders will be placed for {cfg.symbol} (INR 7,000 @ 5x MIS). Continue?",
-                    ["yes", "no"],
-                    "no",
-                )
-                if confirm != "yes":
-                    raise SystemExit("Aborted by user.")
-            return [cfg]
+        if selected_mode == "live":
+            confirm = _prompt_choice(
+                "LIVE MODE WARNING: Real orders will be placed for BSE (INR 10,000 @ 5x MIS). Continue?",
+                ["yes", "no"],
+                "no",
+            )
+            if confirm != "yes":
+                raise SystemExit("Aborted by user.")
+        return [cfg]
+
+    if symbol == "ADANIPOWER" and args.orb_minutes == 60 and args.entry_cutoff is None and args.max_or_pct is None:
+        cfg = build_adanipower_live_preset(access_token, mode=selected_mode)  # type: ignore[arg-type]
+        print(
+            f"\n[{selected_mode.upper()} Mode] ADANIPOWER Strategy: 30m ORB | OR<=2.5% | "
+            f"Cutoff 12:30 | ST(10,3) | INR 7,000 @ 5x MIS\n"
+        )
+        if selected_mode == "live":
+            confirm = _prompt_choice(
+                "LIVE MODE WARNING: Real orders will be placed for ADANIPOWER (INR 7,000 @ 5x MIS). Continue?",
+                ["yes", "no"],
+                "no",
+            )
+            if confirm != "yes":
+                raise SystemExit("Aborted by user.")
+        return [cfg]
 
     product: ProductType = args.product  # type: ignore[assignment]
     direction: DirectionType = args.direction  # type: ignore[assignment]
@@ -308,6 +363,7 @@ def load_configs_interactive(argv: list[str] | None = None) -> list[BotConfig]:
             product=product,
             direction=direction,
             orb_minutes=max(5, int(args.orb_minutes)),
+            initial_sl_mode=args.initial_sl,  # type: ignore[arg-type]
             entry_cutoff_time=args.entry_cutoff,
             min_or_pct=max(0.0, float(args.min_or_pct)),
             max_or_pct=float(args.max_or_pct) if args.max_or_pct is not None else None,

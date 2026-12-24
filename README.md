@@ -4,7 +4,12 @@ Lightweight Python trading bot designed to run on **Termux (Android VPS)** or Li
 Supports **Paper** mode, **Live** mode, and **Dual** mode (**BSE Paper** + **ADANIPOWER Live** simultaneously).
 
 ## Built-In Strategies
-1. **BSE (Paper Default)**: 60m ORB (`09:15`–`10:15` IST), 5m timeframe, Supertrend(10, 3) trailing SL, ₹10,000 INR capital (1x), `BOTH` directions.
+1. **BSE (Combined Winning Preset)**:
+   - **60m ORB** (`09:15`–`10:15` IST), 5m timeframe
+   - **OR Range Filter**: `0.5% – 3.0%`
+   - **Entry Cutoff**: `<= 13:30 IST`
+   - **Initial SL + Trail**: **OR Midpoint Initial SL** + **5m Supertrend(10, 3) Trail**
+   - **Capital & Leverage**: `₹10,000 INR @ 5x MIS` (`INTRADAY`, `BOTH` directions)
 2. **ADANIPOWER (Optimized Low-DD Preset)**:
    - **30m ORB** (`09:15`–`09:45` IST), 5m timeframe, **Supertrend(10, 3)** trailing SL
    - **Entry Cutoff**: `<= 12:30 IST` (skips late-afternoon breakouts)
@@ -21,9 +26,9 @@ chmod +x run.sh
 ```
 
 At the prompt, select:
-- `paper` — Single stock paper mode (press Enter for `BSE`, ₹10,000 INR)
-- `live` — Single stock live mode (offers the optimized `ADANIPOWER` preset automatically if you enter `ADANIPOWER`)
-- `dual` — Runs **BSE (Paper)** and **ADANIPOWER (Live)** at the same time in one process
+- `paper` — Single stock paper mode (press Enter for `BSE`, uses the `0.5%-3.0% OR + 13:30 cutoff + OR Mid SL + ST(10,3)` preset)
+- `live` — Single stock live mode (auto-applies the `BSE` or `ADANIPOWER` preset)
+- `dual` — Runs **ADANIPOWER (Live)** and **BSE (Wallet-Aware)**: checks `/funds` — if wallet `>= ₹17,000`, **BSE also runs Live**; otherwise **only ADANIPOWER runs Live and BSE runs Paper**.
 
 ### Direct CLI Examples
 Run **both** simultaneously (BSE Paper + ADANIPOWER Live):

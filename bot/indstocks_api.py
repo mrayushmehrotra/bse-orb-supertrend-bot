@@ -373,3 +373,37 @@ class INDstocksClient:
     def get_order_book(self) -> Any:
         """Fetch today's order book via GET /order-book."""
         return self._request("GET", "/order-book")
+
+    def get_available_funds(self) -> float | None:
+        """Fetch available cash/margin balance via GET /funds. Returns None on parse failure."""
+        try:
+            payload = self._request("GET", "/funds")
+        except Exception as exc:
+            logger.warning("Could not fetch wallet funds from /funds: %s", exc)
+            return None
+
+        data = payload.get("data", payload) if isinstance(payload, dict) else {}
+        if isinstance(data, dict):
+            for key in (
+                "available_balance",
+                "available_cash",
+                "available_margin",
+                "net_cash",
+                "cash",
+                "sod_balance",
+                "balance",
+            ):
+                if key in data and data[key] is not None:
+                    try:
+                        return float(data[key])
+                    except (TypeError, ValueError):
+                        pass
+            for val in data.values():
+                if isinstance(val, dict):
+                    for key in ("available_balance", "available_cash", "available_margin", "cash", "balance"):
+                        if key in val and val[key] is not None:
+                            try:
+                                return float(val[key])
+                            except (TypeError, ValueError):
+                                pass
+        return None

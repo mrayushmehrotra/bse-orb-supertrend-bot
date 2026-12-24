@@ -199,6 +199,48 @@ class TestORBStrategy(unittest.TestCase):
         self.assertTrue(strat.orb_filtered_out)
         self.assertIsNone(strat.position)
 
+    def test_bse_combined_preset_or_midpoint_sl_and_min_or(self) -> None:
+        session = datetime(2026, 12, 24, 10, 15, tzinfo=IST)
+        # 1) Too-tight OR (100.0 to 100.2 -> 0.2% < 0.5% min_or_pct) is filtered out
+        candles_tight = _make_session_candles(session)[:20]
+        today_open = session.replace(hour=9, minute=15, second=0, microsecond=0)
+        for i in range(12):
+            ts = int((today_open + timedelta(minutes=5 * i)).timestamp())
+            candles_tight.append(Candle(ts=ts, open=100.1, high=100.2, low=100.0, close=100.1))
+
+        bse_cfg = BotConfig(
+            mode="paper",
+            access_token="dummy",
+            symbol="BSE",
+            capital_inr=10_000.0,
+            leverage=5.0,
+            orb_minutes=60,
+            initial_sl_mode="or_midpoint",
+            entry_cutoff_time="13:30",
+            min_or_pct=0.5,
+            max_or_pct=3.0,
+            log_dir=self.log_dir,
+        )
+        strat_tight = ORBSupertrendStrategy(bse_cfg, self.instrument, self.broker)
+        candles_tight.append(Candle(ts=int(session.timestamp()), open=100.2, high=101.0, low=100.1, close=100.8))
+        strat_tight.on_candles(candles_tight, now_ist=session + timedelta(minutes=6))
+        self.assertTrue(strat_tight.orb_filtered_out)
+        self.assertIsNone(strat_tight.position)
+
+        # 2) Valid OR (99.0 to 101.0 -> 2.02% in [0.5%, 3.0%]), OR Midpoint = 100.0
+        candles_ok = _make_session_candles(session)[:20]
+        for i in range(12):
+            ts = int((today_open + timedelta(minutes=5 * i)).timestamp())
+            candles_ok.append(Candle(ts=ts, open=100.0, high=101.0, low=99.0, close=100.2))
+
+        strat_ok = ORBSupertrendStrategy(bse_cfg, self.instrument, self.broker)
+        candles_ok.append(Candle(ts=int(session.timestamp()), open=100.8, high=102.0, low=100.5, close=101.5))
+        strat_ok.on_candles(candles_ok, now_ist=session + timedelta(minutes=6))
+        self.assertIsNotNone(strat_ok.position)
+        assert strat_ok.position is not None
+        self.assertEqual(strat_ok.position.trailing_sl, 100.0)  # OR Midpoint
+        self.assertEqual(strat_ok.position.qty, 492)  # (10,000 * 5) // 101.5 = 492
+
 
 if __name__ == "__main__":
     unittest.main()

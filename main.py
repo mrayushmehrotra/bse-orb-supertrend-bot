@@ -84,6 +84,25 @@ def main() -> int:
 
     threads: list[threading.Thread] = []
     for cfg in configs:
+        if cfg.auto_wallet_mode:
+            funds = client.get_available_funds()
+            if funds is not None and funds >= cfg.bse_live_min_wallet:
+                cfg.mode = "live"
+                logger.info(
+                    "[Wallet Check] Available=INR %.2f >= INR %.2f -> %s will trade LIVE.",
+                    funds,
+                    cfg.bse_live_min_wallet,
+                    cfg.symbol,
+                )
+            else:
+                cfg.mode = "paper"
+                logger.info(
+                    "[Wallet Check] Available=%s (< INR %.2f) -> %s will run in PAPER mode (ADANIPOWER remains LIVE).",
+                    f"INR {funds:.2f}" if funds is not None else "Unknown",
+                    cfg.bse_live_min_wallet,
+                    cfg.symbol,
+                )
+
         broker = _build_broker(cfg, client)
         t = threading.Thread(
             target=run_bot_loop,

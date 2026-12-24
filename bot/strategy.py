@@ -212,7 +212,10 @@ class ORBSupertrendStrategy:
         assert self.orb_levels is not None
         txn_type = "BUY" if side == "LONG" else "SELL"
         qty = self._calculate_order_qty(candle.close)
-        if side == "LONG":
+        orb_mid = (self.orb_levels.high + self.orb_levels.low) / 2.0
+        if self.config.initial_sl_mode == "or_midpoint":
+            init_sl = orb_mid
+        elif side == "LONG":
             init_sl = st.supertrend if st.direction == 1 else self.orb_levels.low
         else:
             init_sl = st.supertrend if st.direction == -1 else self.orb_levels.high
@@ -356,7 +359,12 @@ class ORBSupertrendStrategy:
                             candle.close,
                             st.supertrend,
                         )
-                    if st.direction == -1 or candle.close < self.position.trailing_sl:
+                    st_flip_exit = (
+                        st.direction == -1
+                        if self.config.initial_sl_mode != "or_midpoint"
+                        else (st.direction == -1 and st.supertrend >= self.position.trailing_sl)
+                    )
+                    if st_flip_exit or candle.close < self.position.trailing_sl:
                         self._close_position(
                             candle.close,
                             f"Supertrend(10,3) trailing exit (close={candle.close:.2f}, SL={self.position.trailing_sl:.2f}, ST_dir={st.direction})",
@@ -372,7 +380,12 @@ class ORBSupertrendStrategy:
                             candle.close,
                             st.supertrend,
                         )
-                    if st.direction == 1 or candle.close > self.position.trailing_sl:
+                    st_flip_exit = (
+                        st.direction == 1
+                        if self.config.initial_sl_mode != "or_midpoint"
+                        else (st.direction == 1 and st.supertrend <= self.position.trailing_sl)
+                    )
+                    if st_flip_exit or candle.close > self.position.trailing_sl:
                         self._close_position(
                             candle.close,
                             f"Supertrend(10,3) trailing exit (close={candle.close:.2f}, SL={self.position.trailing_sl:.2f}, ST_dir={st.direction})",
