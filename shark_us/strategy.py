@@ -39,8 +39,8 @@ class USStockConfig:
     pairs: tuple[str, ...] = DEFAULT_US_PAIRS
     api_key: str = ""
     api_secret: str = ""
-    ny_open_time: str = "09:30"  # "09:30" EST (cash open) or "08:00" EST
-    orb_minutes: int = 60  # 60m at 09:30 EST or 30m at 08:00 EST
+    ny_open_time: str = "09:30"  # "09:30" EST = 20:00 IST (8:00 PM IST)
+    orb_minutes_list: tuple[int, ...] = (30, 60)  # Trade BOTH 30m (8:00-8:30 PM IST) and 60m (8:00-9:00 PM IST)
     rr_ratio: float = 1.0  # 1:1 R
     margin_usdt_per_trade: float = 1.18  # ~100 INR
     leverage: float = 10.0  # 10x leverage -> ~11.80 USDT (~1,000 INR) notional
@@ -72,11 +72,14 @@ class NYORBStockStrategy:
     def __init__(
         self,
         pair: str,
+        orb_minutes: int,
         config: USStockConfig,
         broker: USBroker,
         ledger: USStockLedger,
     ) -> None:
         self.pair = pair
+        self.orb_minutes = orb_minutes
+        self.ledger_key = f"{pair}_{orb_minutes}m"
         self.config = config
         self.broker = broker
         self.ledger = ledger
@@ -123,6 +126,7 @@ class NYORBStockStrategy:
             exit_reason=reason,
         )
         self.ledger.record_trade(rec)
+        self.ledger.set_open_position(self.ledger_key, None)
         logger.info(
             "CLOSED [%s] %s %s qty=%.4f | %.2f -> %.2f | PnL=%.4f USDT (%.1fR) | %s",
             self.config.mode.upper(),
@@ -154,7 +158,7 @@ class NYORBStockStrategy:
 
         hh, mm = (int(x) for x in self.config.ny_open_time.split(":"))
         orb_start = datetime(today.year, today.month, today.day, hh, mm, 0, tzinfo=NY_TZ)
-        orb_end = orb_start + timedelta(minutes=self.config.orb_minutes)
+        orb_end = orb_start + timedelta(minutes=self.orb_minutes)
         cutoff = orb_end + timedelta(hours=self.config.entry_cutoff_hours)
 
         for c in closed:
@@ -195,10 +199,10 @@ class NYORBStockStrategy:
                     self.trades_today = 1  # skip flat range
                     continue
                 logger.info(
-                    "[%s] NY %s %dm ORB Ready | High=%.2f | Low=%.2f",
+                    "[%s %dm] NY %s ORB Ready | High=%.2f | Low=%.2f",
                     self.pair,
+                    self.orb_minutes,
                     self.config.ny_open_time,
-                    self.config.orb_minutes,
                     self.orb_high,
                     self.orb_low,
                 )
@@ -243,9 +247,11 @@ class NYORBStockStrategy:
         )
         self.trades_today += 1
         self.ledger.set_open_position(
-            self.pair,
+            self.ledger_key,
             {
                 "trade_id": tid,
+                "pair": self.pair,
+                "orb_minutes": self.orb_minutes,
                 "side": side,
                 "qty": qty,
                 "entry_price": round(fill, 2),
@@ -256,14 +262,23 @@ class NYORBStockStrategy:
 
 
 def run_us_stocks_bot(config: USStockConfig, client: SharkClient, broker: USBroker) -> None:
-    """Poll Shark Exchange for all configured US stock perpetuals."""
+    """Poll Shark Exchange for all configured US stock perpetuals (30m + 60m ORB)."""
     ledger = USStockLedger(
         log_dir=config.log_dir,
         mode=config.mode,
         starting_equity_usdt=100.0,
     )
-    strategies = {
-        pair: NYORBStockStrategy(pair=pair, config=config, broker=broker, ledger=ledger)
+    strategies: dict[str, list[NYORBStockStrategy]] = {
+        pair: [
+            NYORBStockStrategy(
+                pair=pair,
+                orb_minutes=om,
+                config=config,
+                broker=broker,
+                ledger=ledger,
+            )
+            for om in config.orb_minutes_list
+        ]
         for pair in config.pairs
     }
     stop_event = threading.Event()
@@ -276,10 +291,10 @@ def run_us_stocks_bot(config: USStockConfig, client: SharkClient, broker: USBrok
     signal.signal(signal.SIGTERM, _handle_stop)
 
     logger.info(
-        "US Stock Perps Bot started | Mode=%s | NY %s (%dm ORB 1:1R) | Margin=%.2f USDT x%g | Pairs=%s",
+        "US Stock Perps Bot started | Mode=%s | NY %s EST (8:00 PM IST) | ORBs=%s min 1:1R | Margin=%.2f USDT x%g | Pairs=%s",
         config.mode.upper(),
         config.ny_open_time,
-        config.orb_minutes,
+        "+".join(str(m) for m in config.orb_minutes_list),
         config.margin_usdt_per_trade,
         config.leverage,
         ",".join(config.pairs),
@@ -287,13 +302,14 @@ def run_us_stocks_bot(config: USStockConfig, client: SharkClient, broker: USBrok
 
     while not stop_event.is_set():
         now_ny = datetime.now(NY_TZ)
-        for pair, strat in strategies.items():
+        for pair, strat_list in strategies.items():
             if stop_event.is_set():
                 break
             try:
                 candles = client.get_klines(pair=pair, interval="5m", limit=250)
                 if candles:
-                    strat.on_candles(candles, now_ny)
+                    for strat in strat_list:
+                        strat.on_candles(candles, now_ny)
             except Exception as exc:
                 logger.error("[%s] Poll error: %s", pair, exc)
         stop_event.wait(config.poll_interval_sec)

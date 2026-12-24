@@ -40,12 +40,12 @@ class TestNYORBStockStrategy(unittest.TestCase):
             mode="paper",
             pairs=("NVDAUSDT",),
             ny_open_time="09:30",
-            orb_minutes=60,
+            orb_minutes_list=(30, 60),
             margin_usdt_per_trade=1.18,
             leverage=10.0,
             log_dir=self.log_dir,
         )
-        strat = NYORBStockStrategy("NVDAUSDT", cfg, self.broker, self.ledger)
+        strat = NYORBStockStrategy("NVDAUSDT", 60, cfg, self.broker, self.ledger)
         strat.on_candles(candles, now_ny=ny_open + timedelta(minutes=71))
 
         self.assertIsNone(strat.position)

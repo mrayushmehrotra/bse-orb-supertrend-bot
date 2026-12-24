@@ -35,8 +35,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Shark Exchange US Stock Perps NY ORB 1:1 R Bot")
     parser.add_argument("--mode", choices=["paper", "live"], help="Trading mode")
     parser.add_argument("--pairs", default=",".join(DEFAULT_US_PAIRS), help="Comma-separated pairs")
-    parser.add_argument("--ny-open", default="09:30", help="NY session start HH:MM EST (09:30 or 08:00)")
-    parser.add_argument("--orb-minutes", type=int, default=60, choices=[30, 60], help="ORB minutes (30 or 60)")
+    parser.add_argument("--ny-open", default="09:30", help="NY session start HH:MM EST (09:30 = 8:00 PM IST)")
+    parser.add_argument("--orbs", default="30,60", help="Comma-separated ORB minutes to trade (default: 30,60)")
     parser.add_argument("--margin-usdt", type=float, default=1.18, help="Margin per trade in USDT (~100 INR)")
     parser.add_argument("--leverage", type=float, default=10.0, help="Leverage multiplier (default: 10)")
     parser.add_argument("--poll-sec", type=int, default=5, help="Polling interval in seconds (default: 5)")
@@ -75,13 +75,14 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("Aborted by user.")
 
     pairs = tuple(p.strip().upper() for p in args.pairs.split(",") if p.strip())
+    orb_minutes_list = tuple(int(x.strip()) for x in args.orbs.split(",") if x.strip())
     config = USStockConfig(
         mode=mode,
         pairs=pairs,
         api_key=api_key,
         api_secret=api_secret,
         ny_open_time=args.ny_open,
-        orb_minutes=args.orb_minutes,
+        orb_minutes_list=orb_minutes_list,
         margin_usdt_per_trade=max(0.1, float(args.margin_usdt)),
         leverage=max(1.0, float(args.leverage)),
         poll_interval_sec=max(2, int(args.poll_sec)),
