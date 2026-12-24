@@ -26,7 +26,6 @@ def _get_ny_tz() -> tzinfo:
 
 
 NY_TZ = _get_ny_tz()
-UTC_TZ = timezone.utc
 logger = logging.getLogger(__name__)
 
 DEFAULT_US_PAIRS = (
@@ -48,11 +47,6 @@ class USStockConfig:
     api_secret: str = ""
     ny_open_time: str = "09:30"  # "09:30" EST = 20:00 IST (8:00 PM IST)
     orb_minutes_list: tuple[int, ...] = (30, 60)  # Trade BOTH 30m (8:00-8:30 PM IST) and 60m (8:00-9:00 PM IST)
-    london_pairs: tuple[str, ...] = ("ETHUSDT",)
-    london_open_time: str = "07:00"  # "07:00" UTC = 12:30 PM IST
-    london_orb_minutes: int = 60
-    enable_ny: bool = True
-    enable_london: bool = True
     rr_ratio: float = 1.0  # 1:1 R
     margin_usdt_per_trade: float = 2.0  # ~200 INR per trade (for 1,000 INR wallet across 5 pairs)
     leverage: float = 10.0  # 10x leverage -> ~20 USDT (~2,000 INR) notional
@@ -290,83 +284,57 @@ class NYORBStockStrategy:
 
 
 def run_us_stocks_bot(config: USStockConfig, client: SharkClient, broker: USBroker) -> None:
-    """Poll Shark Exchange for London (ETHUSDT 60m) and NY (US stock perps 30m+60m) ORB."""
+    """Poll Shark Exchange for NY US stock perpetuals (30m + 60m ORB)."""
     ledger = USStockLedger(
         log_dir=config.log_dir,
         mode=config.mode,
         starting_equity_usdt=100.0,
     )
-    strategies: dict[str, list[tuple[NYORBStockStrategy, tzinfo]]] = {}
-
-    if config.enable_ny:
-        for pair in config.pairs:
-            strategies.setdefault(pair, []).extend(
-                (
-                    NYORBStockStrategy(
-                        pair=pair,
-                        orb_minutes=om,
-                        config=config,
-                        broker=broker,
-                        ledger=ledger,
-                        session_tz=NY_TZ,
-                        open_time=config.ny_open_time,
-                        session_tag="NY",
-                    ),
-                    NY_TZ,
-                )
-                for om in config.orb_minutes_list
+    strategies: dict[str, list[NYORBStockStrategy]] = {
+        pair: [
+            NYORBStockStrategy(
+                pair=pair,
+                orb_minutes=om,
+                config=config,
+                broker=broker,
+                ledger=ledger,
+                session_tz=NY_TZ,
+                open_time=config.ny_open_time,
+                session_tag="NY",
             )
-
-    if config.enable_london:
-        for pair in config.london_pairs:
-            strategies.setdefault(pair, []).append(
-                (
-                    NYORBStockStrategy(
-                        pair=pair,
-                        orb_minutes=config.london_orb_minutes,
-                        config=config,
-                        broker=broker,
-                        ledger=ledger,
-                        session_tz=UTC_TZ,
-                        open_time=config.london_open_time,
-                        session_tag="LDN",
-                    ),
-                    UTC_TZ,
-                )
-            )
-
+            for om in config.orb_minutes_list
+        ]
+        for pair in config.pairs
+    }
     stop_event = threading.Event()
 
     def _handle_stop(signum: int, _frame: object) -> None:
-        logger.info("Received signal %d, stopping Shark ORB bot...", signum)
+        logger.info("Received signal %d, stopping US stocks bot...", signum)
         stop_event.set()
 
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
 
     logger.info(
-        "Shark ORB Bot started | Mode=%s | Margin=%.2f USDT x%g | NY(%s %s %sm)=%s | London(%s UTC %dm)=%s",
+        "US Stock Perps Bot started | Mode=%s | NY %s EST (8:00 PM IST) | ORBs=%s min 1:1R | Margin=%.2f USDT x%g | Pairs=%s",
         config.mode.upper(),
-        config.margin_usdt_per_trade,
-        config.leverage,
-        "ON" if config.enable_ny else "OFF",
         config.ny_open_time,
         "+".join(str(m) for m in config.orb_minutes_list),
+        config.margin_usdt_per_trade,
+        config.leverage,
         ",".join(config.pairs),
-        config.london_open_time if config.enable_london else "OFF",
-        config.london_orb_minutes,
-        ",".join(config.london_pairs),
     )
 
     while not stop_event.is_set():
-        for pair, strat_pairs in strategies.items():
+        now_ny = datetime.now(NY_TZ)
+        for pair, strat_list in strategies.items():
             if stop_event.is_set():
                 break
             try:
                 candles = client.get_klines(pair=pair, interval="5m", limit=250)
                 if candles:
-                    for strat, tz in strat_pairs:
-                        strat.on_candles(candles, datetime.now(tz))
+                    for strat in strat_list:
+                        strat.on_candles(candles, now_ny)
             except Exception as exc:
                 logger.error("[%s] Poll error: %s", pair, exc)
         stop_event.wait(config.poll_interval_sec)
