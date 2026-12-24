@@ -22,12 +22,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_US_PAIRS = (
     "NVDAUSDT",
+    "AMDUSDT",
     "GOOGLUSDT",
-    "METAUSDT",
-    "MSFTUSDT",
     "AMZNUSDT",
     "TSLAUSDT",
-    "AMDUSDT",
 )
 
 
