@@ -177,7 +177,7 @@ class INDstocksClient:
             reader = csv.DictReader(io.StringIO(csv_text))
             for row in reader:
                 norm = {k.strip().upper(): (v or "").strip() for k, v in row.items() if k}
-                exch = norm.get("EXCHANGE", "").upper()
+                exch = (norm.get("EXCH") or norm.get("EXCHANGE") or "").upper()
                 if exch not in ("NSE", "BSE"):
                     continue
                 if preferred_exchange and exch != preferred_exchange:
