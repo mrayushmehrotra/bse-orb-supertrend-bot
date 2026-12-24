@@ -34,9 +34,13 @@ def setup_logging(log_dir: Path) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Shark Exchange US Stock Perps NY ORB 1:1 R Bot")
     parser.add_argument("--mode", choices=["paper", "live"], help="Trading mode")
-    parser.add_argument("--pairs", default=",".join(DEFAULT_US_PAIRS), help="Comma-separated pairs")
+    parser.add_argument("--session", choices=["all", "ny", "london"], default="all", help="Sessions to trade (default: all)")
+    parser.add_argument("--pairs", default=",".join(DEFAULT_US_PAIRS), help="Comma-separated NY US stock pairs")
     parser.add_argument("--ny-open", default="09:30", help="NY session start HH:MM EST (09:30 = 8:00 PM IST)")
-    parser.add_argument("--orbs", default="30,60", help="Comma-separated ORB minutes to trade (default: 30,60)")
+    parser.add_argument("--orbs", default="30,60", help="Comma-separated NY ORB minutes to trade (default: 30,60)")
+    parser.add_argument("--london-pairs", default="ETHUSDT", help="Comma-separated London pairs (default: ETHUSDT)")
+    parser.add_argument("--london-open", default="07:00", help="London session start HH:MM UTC (07:00 = 12:30 PM IST)")
+    parser.add_argument("--london-orb", type=int, default=60, help="London ORB duration in minutes (default: 60)")
     parser.add_argument("--margin-asset", default="INR", choices=["INR", "USDT"], help="Shark wallet margin asset (default: INR)")
     parser.add_argument("--margin-usdt", type=float, default=2.0, help="Margin per trade in USDT (~200 INR)")
     parser.add_argument("--leverage", type=float, default=10.0, help="Leverage multiplier (default: 10)")
@@ -76,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("Aborted by user.")
 
     pairs = tuple(p.strip().upper() for p in args.pairs.split(",") if p.strip())
+    london_pairs = tuple(p.strip().upper() for p in args.london_pairs.split(",") if p.strip())
     orb_minutes_list = tuple(int(x.strip()) for x in args.orbs.split(",") if x.strip())
     config = USStockConfig(
         mode=mode,
@@ -84,6 +89,11 @@ def main(argv: list[str] | None = None) -> int:
         api_secret=api_secret,
         ny_open_time=args.ny_open,
         orb_minutes_list=orb_minutes_list,
+        london_pairs=london_pairs,
+        london_open_time=args.london_open,
+        london_orb_minutes=max(5, int(args.london_orb)),
+        enable_ny=args.session in ("all", "ny"),
+        enable_london=args.session in ("all", "london"),
         margin_usdt_per_trade=max(0.1, float(args.margin_usdt)),
         leverage=max(1.0, float(args.leverage)),
         margin_asset=args.margin_asset,
