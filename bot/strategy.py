@@ -9,12 +9,12 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Sequence
+from typing import Any, Sequence
 
 from bot.broker import Broker, CompletedTrade, TradeLedger
 from bot.config import BotConfig
 from bot.indicators import Candle, SupertrendPoint, compute_supertrend
-from bot.indstocks_api import IST, INDstocksClient, InstrumentInfo
+from bot.indstocks_api import IST, InstrumentInfo
 
 logger = logging.getLogger(__name__)
 
@@ -407,7 +407,7 @@ class ORBSupertrendStrategy:
 
 def run_bot_loop(
     config: BotConfig,
-    client: INDstocksClient,
+    client: Any,
     broker: Broker,
     stop_event: threading.Event | None = None,
 ) -> None:

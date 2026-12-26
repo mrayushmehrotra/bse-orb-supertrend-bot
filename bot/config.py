@@ -1,4 +1,4 @@
-"""Configuration, CLI argument parsing, and interactive credential prompts."""
+"""Configuration, CLI argument parsing, and interactive broker/credential prompts."""
 
 from __future__ import annotations
 
@@ -10,12 +10,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+BrokerProvider = Literal["kotak_neo", "indmoney"]
 ModeType = Literal["paper", "live"]
 ProductType = Literal["INTRADAY", "CNC"]
 DirectionType = Literal["BOTH", "LONG_ONLY", "SHORT_ONLY"]
 InitialSLType = Literal["supertrend", "or_midpoint"]
 
 CREDS_FILE = Path.home() / ".orb_bot_creds.json"
+KOTAK_CREDS_FILE = Path.home() / ".kotak_neo_creds.json"
 DEFAULT_PAPER_CAPITAL_INR = 10_000.0
 DEFAULT_STOCK_SYMBOL = "BSE"
 DEFAULT_BSE_LIVE_MIN_WALLET = 17_000.0  # 7k reserved for ADANIPOWER + 10k left for BSE
@@ -27,6 +29,11 @@ class BotConfig:
 
     mode: ModeType
     access_token: str
+    broker_provider: BrokerProvider = "kotak_neo"
+    kotak_mobile: str = ""
+    kotak_ucc: str = ""
+    kotak_mpin: str = ""
+    kotak_totp: str = ""
     symbol: str = DEFAULT_STOCK_SYMBOL
     qty: int | None = None
     capital_inr: float = DEFAULT_PAPER_CAPITAL_INR
@@ -68,13 +75,55 @@ def _load_saved_token() -> str | None:
 
 
 def _save_token(token: str) -> None:
-    """Persist access token with strict owner-only permissions (0600)."""
+    """Persist INDstocks access token with strict owner-only permissions (0600)."""
     try:
         CREDS_FILE.write_text(
             json.dumps({"access_token": token}, indent=2),
             encoding="utf-8",
         )
         os.chmod(CREDS_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def _load_saved_kotak_creds() -> dict[str, str]:
+    """Load saved Kotak Neo static credentials from env or ~/.kotak_neo_creds.json."""
+    creds: dict[str, str] = {}
+    if KOTAK_CREDS_FILE.exists():
+        try:
+            raw = json.loads(KOTAK_CREDS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                creds = {k: str(v).strip() for k, v in raw.items() if v}
+        except (OSError, json.JSONDecodeError):
+            pass
+    for env_k, key in (
+        ("KOTAK_ACCESS_TOKEN", "access_token"),
+        ("KOTAK_MOBILE", "mobile_number"),
+        ("KOTAK_UCC", "ucc"),
+        ("KOTAK_MPIN", "mpin"),
+        ("KOTAK_TOTP", "totp"),
+    ):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            creds[key] = val
+    return creds
+
+
+def _save_kotak_creds(access_token: str, mobile: str, ucc: str, mpin: str) -> None:
+    try:
+        KOTAK_CREDS_FILE.write_text(
+            json.dumps(
+                {
+                    "access_token": access_token,
+                    "mobile_number": mobile,
+                    "ucc": ucc,
+                    "mpin": mpin,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(KOTAK_CREDS_FILE, 0o600)
     except OSError:
         pass
 
@@ -106,7 +155,7 @@ def _prompt_int(prompt: str, default: int, minimum: int = 1) -> int:
         print(f"Please enter an integer >= {minimum}.")
 
 
-def _prompt_token(force_prompt: bool = False) -> str:
+def _prompt_indmoney_token(force_prompt: bool = False) -> str:
     """Prompt for INDstocks API Access Token on CLI."""
     saved_token = None if force_prompt else _load_saved_token()
     access_token = ""
@@ -134,6 +183,69 @@ def _prompt_token(force_prompt: bool = False) -> str:
             _save_token(access_token)
 
     return access_token
+
+
+def _prompt_kotak_creds(force_prompt: bool = False) -> dict[str, str]:
+    """Prompt for Kotak Neo API v2 credentials on CLI."""
+    saved = {} if force_prompt else _load_saved_kotak_creds()
+    use_saved = False
+    if all(saved.get(k) for k in ("access_token", "mobile_number", "ucc", "mpin")):
+        ans = _prompt_choice(
+            f"Found saved Kotak Neo credentials (UCC={saved['ucc']}). Use them?",
+            ["yes", "no"],
+            "yes",
+        )
+        use_saved = ans == "yes"
+
+    if use_saved:
+        access_token = saved["access_token"]
+        mobile = saved["mobile_number"]
+        ucc = saved["ucc"]
+        mpin = saved["mpin"]
+    else:
+        access_token = ""
+        while not access_token:
+            access_token = getpass.getpass("Enter Kotak Neo Consumer Key / Access Token (hidden): ").strip()
+        mobile = ""
+        while not mobile:
+            mobile = input("Enter Kotak Neo Registered Mobile (e.g. +9198XXXXXXXX): ").strip()
+        ucc = ""
+        while not ucc:
+            ucc = input("Enter Kotak Neo UCC (Client Code): ").strip()
+        mpin = ""
+        while not mpin:
+            mpin = getpass.getpass("Enter Kotak Neo 6-digit MPIN (hidden): ").strip()
+
+        save_choice = _prompt_choice(
+            f"Save Kotak Neo static credentials to {KOTAK_CREDS_FILE} (0600)?",
+            ["yes", "no"],
+            "no",
+        )
+        if save_choice == "yes":
+            _save_kotak_creds(access_token, mobile, ucc, mpin)
+
+    totp = saved.get("totp", "")
+    while not totp:
+        totp = input("Enter 6-digit Kotak Neo TOTP from Authenticator: ").strip()
+
+    return {
+        "access_token": access_token,
+        "mobile_number": mobile,
+        "ucc": ucc,
+        "mpin": mpin,
+        "totp": totp,
+    }
+
+
+def _apply_broker_creds(cfg: BotConfig, broker_provider: BrokerProvider, creds: dict[str, str]) -> BotConfig:
+    cfg.broker_provider = broker_provider
+    cfg.access_token = creds["access_token"]
+    if broker_provider == "kotak_neo":
+        cfg.kotak_mobile = creds.get("mobile_number", "")
+        cfg.kotak_ucc = creds.get("ucc", "")
+        cfg.kotak_mpin = creds.get("mpin", "")
+        cfg.kotak_totp = creds.get("totp", "")
+    return cfg
 
 
 def build_adanipower_live_preset(access_token: str, *, mode: ModeType = "live") -> BotConfig:
@@ -192,7 +304,6 @@ def build_bse_preset(
     )
 
 
-# Backward-compatible alias
 def build_bse_paper_preset(access_token: str) -> BotConfig:
     return build_bse_preset(access_token, mode="paper")
 
@@ -200,12 +311,17 @@ def build_bse_paper_preset(access_token: str) -> BotConfig:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(
-        description="ORB (5m TF) + Supertrend(10, 3) Bot using INDstocks API",
+        description="ORB (5m TF) + Supertrend(10, 3) Bot (Kotak Neo API / INDmoney)",
+    )
+    parser.add_argument(
+        "--broker",
+        choices=["kotak_neo", "indmoney"],
+        help="Broker API provider (default: kotak_neo)",
     )
     parser.add_argument(
         "--mode",
         choices=["paper", "live", "dual"],
-        help="Trading mode: paper, live, or dual (ADANIPOWER live + BSE wallet-aware live/paper)",
+        help="Trading mode: dual (default), paper, or live",
     )
     parser.add_argument("--dual", action="store_true", help="Run ADANIPOWER Live + BSE (Live if wallet allows, else Paper)")
     parser.add_argument(
@@ -249,24 +365,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def load_configs_interactive(argv: list[str] | None = None) -> list[BotConfig]:
-    """Build one or more BotConfigs from CLI args and interactive prompts."""
+    """Build one or more BotConfigs from CLI args and interactive pre-open prompts."""
     args = parse_args(argv)
 
-    print("\n=== ORB + Supertrend(10, 3) Bot (INDstocks) ===\n")
+    print("\n=== ORB + Supertrend(10, 3) Bot ===\n")
+
+    # Pre-open broker selection (Kotak Neo is default always)
+    broker_provider: BrokerProvider = (
+        args.broker
+        or _prompt_choice("Select broker", ["kotak_neo", "indmoney"], "kotak_neo")
+    )  # type: ignore[assignment]
 
     selected_mode = "dual" if args.dual else (args.mode or _prompt_choice("Select mode", ["dual", "paper", "live"], "dual"))
 
+    if broker_provider == "kotak_neo":
+        creds = _prompt_kotak_creds(force_prompt=args.prompt_creds)
+    else:
+        creds = {"access_token": _prompt_indmoney_token(force_prompt=args.prompt_creds)}
+
     if selected_mode == "dual":
-        access_token = _prompt_token(force_prompt=args.prompt_creds)
-        adani_cfg = build_adanipower_live_preset(access_token, mode="live")
-        bse_cfg = build_bse_preset(
-            access_token,
-            mode="paper",
-            auto_wallet_mode=True,
-            bse_live_min_wallet=max(0.0, float(args.bse_live_min_wallet)),
+        adani_cfg = _apply_broker_creds(
+            build_adanipower_live_preset(creds["access_token"], mode="live"),
+            broker_provider,
+            creds,
+        )
+        bse_cfg = _apply_broker_creds(
+            build_bse_preset(
+                creds["access_token"],
+                mode="paper",
+                auto_wallet_mode=True,
+                bse_live_min_wallet=max(0.0, float(args.bse_live_min_wallet)),
+            ),
+            broker_provider,
+            creds,
         )
         print(
-            "\n[DUAL MODE]\n"
+            f"\n[DUAL MODE | Broker={broker_provider.upper()}]\n"
             "  1) ADANIPOWER (LIVE) : 30m ORB | Cutoff 12:30 | OR<=2.5% | ST(10,3) | INR 7,000 @ 5x MIS\n"
             f"  2) BSE (WALLET-AUTO) : 60m ORB | Cutoff 13:30 | OR 0.5%-3.0% | OR Mid SL + ST(10,3) | INR 10,000 @ 5x MIS\n"
             f"     -> Runs LIVE if wallet >= INR {bse_cfg.bse_live_min_wallet:,.0f}, otherwise runs PAPER automatically.\n"
@@ -285,12 +419,14 @@ def load_configs_interactive(argv: list[str] | None = None) -> list[BotConfig]:
         raw_symbol = input(f"Enter stock symbol (default: {DEFAULT_STOCK_SYMBOL}): ").strip().upper()
         symbol = raw_symbol or DEFAULT_STOCK_SYMBOL
 
-    access_token = _prompt_token(force_prompt=args.prompt_creds)
-
     if symbol == "BSE" and args.entry_cutoff is None and args.max_or_pct is None and args.initial_sl == "supertrend":
-        cfg = build_bse_preset(access_token, mode=selected_mode)  # type: ignore[arg-type]
+        cfg = _apply_broker_creds(
+            build_bse_preset(creds["access_token"], mode=selected_mode),  # type: ignore[arg-type]
+            broker_provider,
+            creds,
+        )
         print(
-            f"\n[{selected_mode.upper()} Mode] BSE Strategy: 60m ORB | OR 0.5%-3.0% | "
+            f"\n[{selected_mode.upper()} Mode | {broker_provider.upper()}] BSE Strategy: 60m ORB | OR 0.5%-3.0% | "
             f"Cutoff 13:30 | OR Mid SL + ST(10,3) | INR 10,000 @ 5x MIS\n"
         )
         if selected_mode == "live":
@@ -304,9 +440,13 @@ def load_configs_interactive(argv: list[str] | None = None) -> list[BotConfig]:
         return [cfg]
 
     if symbol == "ADANIPOWER" and args.orb_minutes == 60 and args.entry_cutoff is None and args.max_or_pct is None:
-        cfg = build_adanipower_live_preset(access_token, mode=selected_mode)  # type: ignore[arg-type]
+        cfg = _apply_broker_creds(
+            build_adanipower_live_preset(creds["access_token"], mode=selected_mode),  # type: ignore[arg-type]
+            broker_provider,
+            creds,
+        )
         print(
-            f"\n[{selected_mode.upper()} Mode] ADANIPOWER Strategy: 30m ORB | OR<=2.5% | "
+            f"\n[{selected_mode.upper()} Mode | {broker_provider.upper()}] ADANIPOWER Strategy: 30m ORB | OR<=2.5% | "
             f"Cutoff 12:30 | ST(10,3) | INR 7,000 @ 5x MIS\n"
         )
         if selected_mode == "live":
@@ -347,31 +487,30 @@ def load_configs_interactive(argv: list[str] | None = None) -> list[BotConfig]:
         if product == "CNC":
             direction = "LONG_ONLY"
         print(
-            f"\n[Paper Mode] Stock={symbol} | Capital=INR {args.capital:,.2f} x{args.leverage:g} | "
+            f"\n[Paper Mode | {broker_provider.upper()}] Stock={symbol} | Capital=INR {args.capital:,.2f} x{args.leverage:g} | "
             f"{args.orb_minutes}m ORB (5m TF) + Supertrend(10, 3)\n"
         )
 
-    return [
-        BotConfig(
-            mode=selected_mode,  # type: ignore[arg-type]
-            access_token=access_token,
-            symbol=symbol,
-            security_id=args.security_id,
-            qty=qty,
-            capital_inr=max(100.0, float(args.capital)),
-            leverage=max(1.0, float(args.leverage)),
-            product=product,
-            direction=direction,
-            orb_minutes=max(5, int(args.orb_minutes)),
-            initial_sl_mode=args.initial_sl,  # type: ignore[arg-type]
-            entry_cutoff_time=args.entry_cutoff,
-            min_or_pct=max(0.0, float(args.min_or_pct)),
-            max_or_pct=float(args.max_or_pct) if args.max_or_pct is not None else None,
-            max_trades_per_day=max(1, args.max_trades),
-            square_off_time=args.square_off,
-            poll_interval_sec=max(2, args.poll_sec),
-        )
-    ]
+    cfg = BotConfig(
+        mode=selected_mode,  # type: ignore[arg-type]
+        access_token=creds["access_token"],
+        symbol=symbol,
+        security_id=args.security_id,
+        qty=qty,
+        capital_inr=max(100.0, float(args.capital)),
+        leverage=max(1.0, float(args.leverage)),
+        product=product,
+        direction=direction,
+        orb_minutes=max(5, int(args.orb_minutes)),
+        initial_sl_mode=args.initial_sl,  # type: ignore[arg-type]
+        entry_cutoff_time=args.entry_cutoff,
+        min_or_pct=max(0.0, float(args.min_or_pct)),
+        max_or_pct=float(args.max_or_pct) if args.max_or_pct is not None else None,
+        max_trades_per_day=max(1, args.max_trades),
+        square_off_time=args.square_off,
+        poll_interval_sec=max(2, args.poll_sec),
+    )
+    return [_apply_broker_creds(cfg, broker_provider, creds)]
 
 
 def load_config_interactive(argv: list[str] | None = None) -> BotConfig:

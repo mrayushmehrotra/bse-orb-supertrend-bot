@@ -1,4 +1,4 @@
-"""Entrypoint for the ORB (5m TF) + Supertrend(10, 3) trading bot (single or dual mode)."""
+"""Entrypoint for the ORB (5m TF) + Supertrend(10, 3) trading bot (Kotak Neo / INDmoney)."""
 
 from __future__ import annotations
 
@@ -8,10 +8,12 @@ import sys
 import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Any
 
 from bot.broker import Broker, LiveBroker, PaperBroker
 from bot.config import BotConfig, load_configs_interactive
 from bot.indstocks_api import INDstocksClient
+from bot.kotak_neo_api import KotakNeoClient
 from bot.strategy import run_bot_loop
 
 
@@ -43,7 +45,24 @@ def setup_logging(log_dir: Path) -> None:
     root.addHandler(file_handler)
 
 
-def _build_broker(config: BotConfig, client: INDstocksClient) -> Broker:
+def _build_client(config: BotConfig) -> Any:
+    if config.broker_provider == "kotak_neo":
+        return KotakNeoClient(
+            access_token=config.access_token,
+            mobile_number=config.kotak_mobile,
+            ucc=config.kotak_ucc,
+            mpin=config.kotak_mpin,
+            totp=config.kotak_totp,
+            cache_dir=config.log_dir,
+        )
+    return INDstocksClient(
+        access_token=config.access_token,
+        base_url=config.base_url,
+        cache_dir=config.log_dir,
+    )
+
+
+def _build_broker(config: BotConfig, client: Any) -> Broker:
     if config.mode == "live":
         return LiveBroker(
             client=client,
@@ -61,11 +80,7 @@ def main() -> int:
     configs = load_configs_interactive()
     setup_logging(configs[0].log_dir)
 
-    client = INDstocksClient(
-        access_token=configs[0].access_token,
-        base_url=configs[0].base_url,
-        cache_dir=configs[0].log_dir,
-    )
+    client = _build_client(configs[0])
 
     if len(configs) == 1:
         broker = _build_broker(configs[0], client)

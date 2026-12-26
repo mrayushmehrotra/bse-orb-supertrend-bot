@@ -350,6 +350,7 @@ class INDstocksClient:
         order_type: str = "MARKET",
         limit_price: float | None = None,
         algo_id: str = "9999999999999999",
+        trading_symbol: str | None = None,
     ) -> dict[str, Any]:
         """Place an equity order via POST /order."""
         body: dict[str, Any] = {

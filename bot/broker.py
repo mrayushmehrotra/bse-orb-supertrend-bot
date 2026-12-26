@@ -195,7 +195,11 @@ class _TradeJournalMixin:
 class PaperBroker(_TradeJournalMixin):
     """Simulated order execution using INDstocks live feed."""
 
-    def __init__(self, client: INDstocksClient, log_dir: Path = Path("logs")) -> None:
+    def __init__(
+        self,
+        client: Any,
+        log_dir: Path = Path("logs"),
+    ) -> None:
         super().__init__(log_dir)
         self.client = client
 
@@ -247,7 +251,7 @@ class LiveBroker(_TradeJournalMixin):
 
     def __init__(
         self,
-        client: INDstocksClient,
+        client: Any,
         algo_id: str = "9999999999999999",
         log_dir: Path = Path("logs"),
     ) -> None:
@@ -273,6 +277,7 @@ class LiveBroker(_TradeJournalMixin):
             exchange=instrument.exchange,
             order_type="MARKET",
             algo_id=self.algo_id,
+            trading_symbol=instrument.trading_symbol,
         )
         order_id = str(
             resp.get("order_id")
