@@ -9,7 +9,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from bot.broker import Broker, CompletedTrade, TradeLedger
 from bot.config import BotConfig
@@ -77,10 +77,12 @@ class ORBSupertrendStrategy:
         instrument: InstrumentInfo,
         broker: Broker,
         ledger: TradeLedger | None = None,
+        balance_fetcher: Callable[[], float | None] | None = None,
     ) -> None:
         self.config = config
         self.instrument = instrument
         self.broker = broker
+        self.balance_fetcher = balance_fetcher
         self.ledger = ledger or TradeLedger(
             log_dir=config.log_dir,
             mode=config.mode,
@@ -113,18 +115,28 @@ class ORBSupertrendStrategy:
         if self.config.qty is not None and self.config.qty > 0:
             return self.config.qty
         available_capital = max(0.0, self.ledger.current_capital_inr)
+        if self.balance_fetcher is not None:
+            try:
+                live_funds = self.balance_fetcher()
+                if live_funds is not None and live_funds >= 0:
+                    available_capital = live_funds
+            except Exception as exc:
+                logger.debug("[%s] Balance fetch fallback to ledger capital: %s", self.instrument.trading_symbol, exc)
+
         buying_power = available_capital * max(1.0, self.config.leverage)
         if ref_price <= 0:
-            return 1
+            return 0
         qty = int(buying_power // ref_price)
         if qty < 1:
             logger.warning(
-                "[%s] Price %.2f exceeds buying power %.2f; defaulting qty to 1.",
+                "[%s] Insufficient buying power INR %.2f (Wallet INR %.2f x %gx) for 1 share @ %.2f; skipping trade.",
                 self.instrument.trading_symbol,
-                ref_price,
                 buying_power,
+                available_capital,
+                self.config.leverage,
+                ref_price,
             )
-            return 1
+            return 0
         return qty
 
     def _sync_open_position_ledger(self, ltp: float | None = None) -> None:
@@ -212,6 +224,8 @@ class ORBSupertrendStrategy:
         assert self.orb_levels is not None
         txn_type = "BUY" if side == "LONG" else "SELL"
         qty = self._calculate_order_qty(candle.close)
+        if qty < 1:
+            return
         orb_mid = (self.orb_levels.high + self.orb_levels.low) / 2.0
         if self.config.initial_sl_mode == "or_midpoint":
             init_sl = orb_mid
@@ -416,21 +430,28 @@ def run_bot_loop(
         config.symbol,
         explicit_security_id=config.security_id,
     )
+    live_funds = None
+    if hasattr(client, "get_available_funds"):
+        try:
+            live_funds = client.get_available_funds()
+        except Exception:
+            live_funds = None
+
     ledger = TradeLedger(
         log_dir=config.log_dir,
         mode=config.mode,
         symbol=config.symbol,
-        starting_capital_inr=config.capital_inr,
+        starting_capital_inr=live_funds if (live_funds is not None and live_funds > 0) else config.capital_inr,
     )
     logger.info(
-        "[%s:%s] Mode=%s | %dm ORB | Cutoff=%s | MaxOR%%=%s | Capital=INR %.2f (%gx) | Product=%s",
+        "[%s:%s] Mode=%s | %dm ORB | Cutoff=%s | MaxOR%%=%s | Wallet=INR %.2f (%gx) | Product=%s",
         instrument.exchange,
         instrument.trading_symbol,
         config.mode.upper(),
         config.orb_minutes,
         config.entry_cutoff_time or "None",
         f"{config.max_or_pct:.2f}%" if config.max_or_pct is not None else "None",
-        ledger.current_capital_inr,
+        live_funds if live_funds is not None else ledger.current_capital_inr,
         config.leverage,
         config.product,
     )
@@ -440,6 +461,7 @@ def run_bot_loop(
         instrument=instrument,
         broker=broker,
         ledger=ledger,
+        balance_fetcher=getattr(client, "get_available_funds", None),
     )
 
     if stop_event is None:

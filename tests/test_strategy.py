@@ -241,6 +241,51 @@ class TestORBStrategy(unittest.TestCase):
         self.assertEqual(strat_ok.position.trailing_sl, 100.0)  # OR Midpoint
         self.assertEqual(strat_ok.position.qty, 492)  # (10,000 * 5) // 101.5 = 492
 
+    def test_dynamic_wallet_balance_sizing_3k_at_5x(self) -> None:
+        session = datetime(2026, 12, 24, 10, 15, tzinfo=IST)
+        candles = _make_session_candles(session)[:20]
+        today_open = session.replace(hour=9, minute=15, second=0, microsecond=0)
+        # Scale candles to BSE ~4200 price level (OR 4160..4210 -> ~1.2% in [0.5%, 3.0%])
+        for i in range(12):
+            ts = int((today_open + timedelta(minutes=5 * i)).timestamp())
+            candles.append(Candle(ts=ts, open=4180.0, high=4210.0, low=4160.0, close=4190.0))
+
+        bse_cfg = BotConfig(
+            mode="live",
+            access_token="dummy",
+            symbol="BSE",
+            capital_inr=10_000.0,  # ignored when live wallet returns 3000
+            leverage=5.0,
+            orb_minutes=60,
+            initial_sl_mode="or_midpoint",
+            entry_cutoff_time="13:30",
+            min_or_pct=0.5,
+            max_or_pct=3.0,
+            log_dir=self.log_dir,
+        )
+        # Live wallet has 3,000 INR -> 3,000 * 5 = 15,000 -> 15,000 // 4,220 = 3 shares
+        strat = ORBSupertrendStrategy(
+            bse_cfg,
+            self.instrument,
+            self.broker,
+            balance_fetcher=lambda: 3_000.0,
+        )
+        candles.append(Candle(ts=int(session.timestamp()), open=4205.0, high=4230.0, low=4200.0, close=4220.0))
+        strat.on_candles(candles, now_ist=session + timedelta(minutes=6))
+        self.assertIsNotNone(strat.position)
+        assert strat.position is not None
+        self.assertEqual(strat.position.qty, 3)
+
+        # If wallet only has 500 INR (500*5 = 2500 < 4220), skip safely
+        strat_low = ORBSupertrendStrategy(
+            bse_cfg,
+            self.instrument,
+            self.broker,
+            balance_fetcher=lambda: 500.0,
+        )
+        strat_low.on_candles(candles, now_ist=session + timedelta(minutes=6))
+        self.assertIsNone(strat_low.position)
+
 
 if __name__ == "__main__":
     unittest.main()
