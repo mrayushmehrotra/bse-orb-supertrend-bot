@@ -4,5 +4,3 @@ __pycache__/
 logs/
 .env
 *.csv
-shark_us/local_creds.py
-bot/local_kotak_creds.py

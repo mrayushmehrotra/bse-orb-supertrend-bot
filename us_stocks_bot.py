@@ -10,6 +10,7 @@ import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from bot.env_loader import load_dotenv
 from shark_us.broker import LiveUSBroker, PaperUSBroker, USBroker
 from shark_us.shark_api import SharkClient
 from shark_us.strategy import DEFAULT_US_PAIRS, USStockConfig, run_us_stocks_bot
@@ -45,6 +46,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_dotenv()
     args = parse_args(argv)
     print("\n=== Shark Exchange US Stock Perps (NY ORB 1:1 R) ===\n")
 
@@ -55,14 +57,6 @@ def main(argv: list[str] | None = None) -> int:
 
     api_key = os.environ.get("SHARK_API_KEY", "").strip()
     api_secret = os.environ.get("SHARK_API_SECRET", "").strip()
-    if not api_key or not api_secret:
-        try:
-            from shark_us.local_creds import SHARK_API_KEY, SHARK_API_SECRET
-
-            api_key = api_key or SHARK_API_KEY.strip()
-            api_secret = api_secret or SHARK_API_SECRET.strip()
-        except ImportError:
-            pass
 
     if mode == "live":
         if not api_key:

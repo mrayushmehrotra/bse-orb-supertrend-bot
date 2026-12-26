@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from bot.env_loader import load_dotenv
+
 BrokerProvider = Literal["kotak_neo", "indmoney"]
 ModeType = Literal["paper", "live"]
 ProductType = Literal["INTRADAY", "CNC"]
@@ -88,15 +90,8 @@ def _save_token(token: str) -> None:
 
 
 def _load_saved_kotak_creds() -> dict[str, str]:
-    """Load saved Kotak Neo credentials from local_kotak_creds.py, env, or ~/.kotak_neo_creds.json."""
+    """Load saved Kotak Neo credentials from .env / environment or ~/.kotak_neo_creds.json."""
     creds: dict[str, str] = {}
-    try:
-        from bot.local_kotak_creds import KOTAK_ACCESS_TOKEN
-
-        if KOTAK_ACCESS_TOKEN.strip():
-            creds["access_token"] = KOTAK_ACCESS_TOKEN.strip()
-    except ImportError:
-        pass
     if KOTAK_CREDS_FILE.exists():
         try:
             raw = json.loads(KOTAK_CREDS_FILE.read_text(encoding="utf-8"))
@@ -388,7 +383,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def load_configs_interactive(argv: list[str] | None = None) -> list[BotConfig]:
-    """Build one or more BotConfigs from CLI args and interactive pre-open prompts."""
+    """Build one or more BotConfigs from .env, CLI args, and interactive pre-open prompts."""
+    load_dotenv()
     args = parse_args(argv)
 
     print("\n=== ORB + Supertrend(10, 3) Bot ===\n")
