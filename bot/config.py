@@ -88,8 +88,15 @@ def _save_token(token: str) -> None:
 
 
 def _load_saved_kotak_creds() -> dict[str, str]:
-    """Load saved Kotak Neo static credentials from env or ~/.kotak_neo_creds.json."""
+    """Load saved Kotak Neo credentials from local_kotak_creds.py, env, or ~/.kotak_neo_creds.json."""
     creds: dict[str, str] = {}
+    try:
+        from bot.local_kotak_creds import KOTAK_ACCESS_TOKEN
+
+        if KOTAK_ACCESS_TOKEN.strip():
+            creds["access_token"] = KOTAK_ACCESS_TOKEN.strip()
+    except ImportError:
+        pass
     if KOTAK_CREDS_FILE.exists():
         try:
             raw = json.loads(KOTAK_CREDS_FILE.read_text(encoding="utf-8"))
@@ -195,7 +202,9 @@ def _prompt_kotak_creds(force_prompt: bool = False) -> dict[str, str]:
         mpin = saved["mpin"]
         totp_secret = saved.get("totp_secret", "")
     else:
-        access_token = ""
+        access_token = saved.get("access_token", "")
+        if access_token:
+            print("Loaded Kotak Neo Consumer Key from local config.")
         while not access_token:
             access_token = getpass.getpass("Enter Kotak Neo Consumer Key / Access Token (hidden): ").strip()
         mobile = ""
