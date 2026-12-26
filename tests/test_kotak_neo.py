@@ -9,14 +9,19 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from bot.config import load_configs_interactive
-from bot.kotak_neo_api import KotakNeoClient
+from bot.kotak_neo_api import KotakNeoClient, generate_totp
 
 
 class TestKotakNeo(unittest.TestCase):
+    def test_pure_python_totp_generator(self) -> None:
+        code = generate_totp("JBSWY3DPEHPK3PXP")
+        self.assertEqual(len(code), 6)
+        self.assertTrue(code.isdigit())
+
     def test_preopen_defaults_to_kotak_neo(self) -> None:
         with (
-            patch("builtins.input", side_effect=["", "dual", "no", "+919876543210", "UCC123", "no", "123456", "yes"]),
-            patch("getpass.getpass", side_effect=["consumer_key_abc", "654321"]),
+            patch("builtins.input", side_effect=["", "dual", "+919876543210", "UCC123", "no", "123456", "yes"]),
+            patch("getpass.getpass", side_effect=["consumer_key_abc", "654321", ""]),
             patch("bot.config._load_saved_kotak_creds", return_value={}),
         ):
             cfgs = load_configs_interactive([])

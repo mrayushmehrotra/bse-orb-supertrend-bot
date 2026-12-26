@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
+import hmac
 import io
 import json
 import logging
+import struct
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,6 +21,20 @@ from bot.indicators import Candle
 from bot.indstocks_api import IST, InstrumentInfo
 
 logger = logging.getLogger(__name__)
+KOTAK_SESSION_FILE = Path.home() / ".kotak_neo_session.json"
+
+
+def generate_totp(secret_base32: str, interval: int = 30, digits: int = 6) -> str:
+    """Pure-Python RFC 6238 TOTP generator (no pyotp dependency needed on Termux)."""
+    cleaned = "".join(secret_base32.strip().upper().split())
+    padding = "=" * ((8 - len(cleaned) % 8) % 8)
+    key = base64.b32decode(cleaned + padding, casefold=True)
+    counter = int(time.time()) // interval
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % (10**digits)
+    return str(code_int).zfill(digits)
 
 
 class KotakNeoAPIError(RuntimeError):
@@ -36,7 +54,8 @@ class KotakNeoClient:
         mobile_number: str,
         ucc: str,
         mpin: str,
-        totp: str,
+        totp: str = "",
+        totp_secret: str = "",
         cache_dir: Path = Path("logs"),
         timeout: int = 15,
     ) -> None:
@@ -45,6 +64,7 @@ class KotakNeoClient:
         self.ucc = ucc.strip()
         self.mpin = mpin.strip()
         self.totp = totp.strip()
+        self.totp_secret = totp_secret.strip()
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.timeout = timeout
@@ -56,8 +76,54 @@ class KotakNeoClient:
         self._live_bars: dict[str, dict[int, Candle]] = {}
         self._yf_symbol_map: dict[str, str] = {}
 
-        if self.access_token and self.mobile_number and self.ucc and self.mpin and self.totp:
-            self.authenticate()
+        if self.access_token and self.mobile_number and self.ucc and self.mpin:
+            if not self._try_reuse_session():
+                if not self.totp and self.totp_secret:
+                    self.totp = generate_totp(self.totp_secret)
+                if self.totp:
+                    self.authenticate()
+
+    def _try_reuse_session(self) -> bool:
+        """Reuse today's cached Kotak Neo trading session if still valid."""
+        if not KOTAK_SESSION_FILE.exists():
+            return False
+        try:
+            data = json.loads(KOTAK_SESSION_FILE.read_text(encoding="utf-8"))
+            today_str = datetime.now(IST).strftime("%Y-%m-%d")
+            if data.get("date") != today_str or data.get("ucc") != self.ucc:
+                return False
+            self.trading_token = str(data.get("trading_token", ""))
+            self.trading_sid = str(data.get("trading_sid", ""))
+            self.base_url = str(data.get("base_url", self.base_url)).rstrip("/")
+            if not self.trading_token or not self.trading_sid:
+                return False
+            if self.get_available_funds() is not None:
+                logger.info("Reused active Kotak Neo session for today (UCC=%s).", self.ucc)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _save_session(self) -> None:
+        try:
+            import os
+
+            KOTAK_SESSION_FILE.write_text(
+                json.dumps(
+                    {
+                        "date": datetime.now(IST).strftime("%Y-%m-%d"),
+                        "ucc": self.ucc,
+                        "trading_token": self.trading_token,
+                        "trading_sid": self.trading_sid,
+                        "base_url": self.base_url,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(KOTAK_SESSION_FILE, 0o600)
+        except OSError:
+            pass
 
     def authenticate(self) -> None:
         """Perform 2-step Kotak Neo TOTP + MPIN authentication."""
@@ -110,6 +176,7 @@ class KotakNeoClient:
         if not self.trading_token or not self.trading_sid:
             raise KotakNeoAPIError(f"Kotak Neo MPIN validate missing session tokens: {resp2.text[:300]}")
 
+        self._save_session()
         logger.info("Kotak Neo authenticated (UCC=%s, baseUrl=%s)", self.ucc, self.base_url)
 
     def _auth_headers(self) -> dict[str, str]:

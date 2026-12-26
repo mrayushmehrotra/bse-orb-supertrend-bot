@@ -34,6 +34,7 @@ class BotConfig:
     kotak_ucc: str = ""
     kotak_mpin: str = ""
     kotak_totp: str = ""
+    kotak_totp_secret: str = ""
     symbol: str = DEFAULT_STOCK_SYMBOL
     qty: int | None = None
     capital_inr: float = DEFAULT_PAPER_CAPITAL_INR
@@ -102,6 +103,7 @@ def _load_saved_kotak_creds() -> dict[str, str]:
         ("KOTAK_UCC", "ucc"),
         ("KOTAK_MPIN", "mpin"),
         ("KOTAK_TOTP", "totp"),
+        ("KOTAK_TOTP_SECRET", "totp_secret"),
     ):
         val = os.environ.get(env_k, "").strip()
         if val:
@@ -109,7 +111,7 @@ def _load_saved_kotak_creds() -> dict[str, str]:
     return creds
 
 
-def _save_kotak_creds(access_token: str, mobile: str, ucc: str, mpin: str) -> None:
+def _save_kotak_creds(access_token: str, mobile: str, ucc: str, mpin: str, totp_secret: str = "") -> None:
     try:
         KOTAK_CREDS_FILE.write_text(
             json.dumps(
@@ -118,6 +120,7 @@ def _save_kotak_creds(access_token: str, mobile: str, ucc: str, mpin: str) -> No
                     "mobile_number": mobile,
                     "ucc": ucc,
                     "mpin": mpin,
+                    "totp_secret": totp_secret,
                 },
                 indent=2,
             ),
@@ -156,52 +159,41 @@ def _prompt_int(prompt: str, default: int, minimum: int = 1) -> int:
 
 
 def _prompt_indmoney_token(force_prompt: bool = False) -> str:
-    """Prompt for INDstocks API Access Token on CLI."""
+    """Load saved INDstocks token automatically, or prompt once on CLI."""
     saved_token = None if force_prompt else _load_saved_token()
-    access_token = ""
     if saved_token:
-        use_saved = _prompt_choice(
-            "Found saved/env INDstocks access token. Use it?",
-            ["yes", "no"],
-            "yes",
-        )
-        if use_saved == "yes":
-            access_token = saved_token
+        print("Using saved/env INDstocks access token (pass --prompt-creds to change).")
+        return saved_token
 
+    access_token = ""
     while not access_token:
         access_token = getpass.getpass("Enter INDstocks API Access Token (hidden): ").strip()
         if not access_token:
             print("Access token cannot be empty.")
 
-    if access_token != saved_token:
-        save_choice = _prompt_choice(
-            f"Save token to {CREDS_FILE} (0600) for convenience?",
-            ["yes", "no"],
-            "no",
-        )
-        if save_choice == "yes":
-            _save_token(access_token)
+    save_choice = _prompt_choice(
+        f"Save token to {CREDS_FILE} (0600) so you don't have to re-enter?",
+        ["yes", "no"],
+        "yes",
+    )
+    if save_choice == "yes":
+        _save_token(access_token)
 
     return access_token
 
 
 def _prompt_kotak_creds(force_prompt: bool = False) -> dict[str, str]:
-    """Prompt for Kotak Neo API v2 credentials on CLI."""
-    saved = {} if force_prompt else _load_saved_kotak_creds()
-    use_saved = False
-    if all(saved.get(k) for k in ("access_token", "mobile_number", "ucc", "mpin")):
-        ans = _prompt_choice(
-            f"Found saved Kotak Neo credentials (UCC={saved['ucc']}). Use them?",
-            ["yes", "no"],
-            "yes",
-        )
-        use_saved = ans == "yes"
+    """Load saved Kotak Neo credentials automatically, or prompt once on CLI."""
+    from bot.kotak_neo_api import KOTAK_SESSION_FILE, generate_totp
 
-    if use_saved:
+    saved = {} if force_prompt else _load_saved_kotak_creds()
+    if all(saved.get(k) for k in ("access_token", "mobile_number", "ucc", "mpin")):
+        print(f"Using saved Kotak Neo credentials (UCC={saved['ucc']}; pass --prompt-creds to change).")
         access_token = saved["access_token"]
         mobile = saved["mobile_number"]
         ucc = saved["ucc"]
         mpin = saved["mpin"]
+        totp_secret = saved.get("totp_secret", "")
     else:
         access_token = ""
         while not access_token:
@@ -215,17 +207,37 @@ def _prompt_kotak_creds(force_prompt: bool = False) -> dict[str, str]:
         mpin = ""
         while not mpin:
             mpin = getpass.getpass("Enter Kotak Neo 6-digit MPIN (hidden): ").strip()
+        totp_secret = getpass.getpass(
+            "Optional: Enter Kotak TOTP Base32 Secret for auto-login (or press Enter to skip): "
+        ).strip()
 
         save_choice = _prompt_choice(
-            f"Save Kotak Neo static credentials to {KOTAK_CREDS_FILE} (0600)?",
+            f"Save Kotak Neo credentials to {KOTAK_CREDS_FILE} (0600) so you don't login each time?",
             ["yes", "no"],
-            "no",
+            "yes",
         )
         if save_choice == "yes":
-            _save_kotak_creds(access_token, mobile, ucc, mpin)
+            _save_kotak_creds(access_token, mobile, ucc, mpin, totp_secret)
 
     totp = saved.get("totp", "")
-    while not totp:
+    if not totp and totp_secret:
+        totp = generate_totp(totp_secret)
+        print("Auto-generated Kotak Neo TOTP from saved secret.")
+
+    has_today_session = False
+    if not totp and KOTAK_SESSION_FILE.exists():
+        try:
+            sdata = json.loads(KOTAK_SESSION_FILE.read_text(encoding="utf-8"))
+            from datetime import datetime
+            from bot.indstocks_api import IST
+
+            if sdata.get("date") == datetime.now(IST).strftime("%Y-%m-%d") and sdata.get("ucc") == ucc:
+                has_today_session = True
+                print("Found active Kotak Neo session for today; skipping TOTP prompt.")
+        except Exception:
+            pass
+
+    while not totp and not has_today_session:
         totp = input("Enter 6-digit Kotak Neo TOTP from Authenticator: ").strip()
 
     return {
@@ -234,6 +246,7 @@ def _prompt_kotak_creds(force_prompt: bool = False) -> dict[str, str]:
         "ucc": ucc,
         "mpin": mpin,
         "totp": totp,
+        "totp_secret": totp_secret,
     }
 
 
@@ -245,6 +258,7 @@ def _apply_broker_creds(cfg: BotConfig, broker_provider: BrokerProvider, creds: 
         cfg.kotak_ucc = creds.get("ucc", "")
         cfg.kotak_mpin = creds.get("mpin", "")
         cfg.kotak_totp = creds.get("totp", "")
+        cfg.kotak_totp_secret = creds.get("totp_secret", "")
     return cfg
 
 

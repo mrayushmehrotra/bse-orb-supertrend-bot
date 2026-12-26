@@ -53,6 +53,7 @@ def _build_client(config: BotConfig) -> Any:
             ucc=config.kotak_ucc,
             mpin=config.kotak_mpin,
             totp=config.kotak_totp,
+            totp_secret=config.kotak_totp_secret,
             cache_dir=config.log_dir,
         )
     return INDstocksClient(
