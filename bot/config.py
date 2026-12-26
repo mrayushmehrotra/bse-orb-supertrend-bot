@@ -18,8 +18,6 @@ ProductType = Literal["INTRADAY", "CNC"]
 DirectionType = Literal["BOTH", "LONG_ONLY", "SHORT_ONLY"]
 InitialSLType = Literal["supertrend", "or_midpoint"]
 
-CREDS_FILE = Path.home() / ".orb_bot_creds.json"
-KOTAK_CREDS_FILE = Path.home() / ".kotak_neo_creds.json"
 DEFAULT_PAPER_CAPITAL_INR = 10_000.0
 DEFAULT_STOCK_SYMBOL = "BSE"
 DEFAULT_BSE_LIVE_MIN_WALLET = 17_000.0  # 7k reserved for ADANIPOWER + 10k left for BSE
@@ -62,43 +60,9 @@ class BotConfig:
     bse_live_min_wallet: float = DEFAULT_BSE_LIVE_MIN_WALLET
 
 
-def _load_saved_token() -> str | None:
-    """Load saved INDstocks access token from env or ~/.orb_bot_creds.json."""
-    env_token = os.environ.get("INDSTOCKS_ACCESS_TOKEN", "").strip()
-    if env_token:
-        return env_token
-    if not CREDS_FILE.exists():
-        return None
-    try:
-        data = json.loads(CREDS_FILE.read_text(encoding="utf-8"))
-        token = str(data.get("access_token", "")).strip()
-        return token or None
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
-def _save_token(token: str) -> None:
-    """Persist INDstocks access token with strict owner-only permissions (0600)."""
-    try:
-        CREDS_FILE.write_text(
-            json.dumps({"access_token": token}, indent=2),
-            encoding="utf-8",
-        )
-        os.chmod(CREDS_FILE, 0o600)
-    except OSError:
-        pass
-
-
 def _load_saved_kotak_creds() -> dict[str, str]:
-    """Load saved Kotak Neo credentials from .env / environment or ~/.kotak_neo_creds.json."""
+    """Load Kotak Neo credentials from .env / environment variables."""
     creds: dict[str, str] = {}
-    if KOTAK_CREDS_FILE.exists():
-        try:
-            raw = json.loads(KOTAK_CREDS_FILE.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                creds = {k: str(v).strip() for k, v in raw.items() if v}
-        except (OSError, json.JSONDecodeError):
-            pass
     for env_k, key in (
         ("KOTAK_ACCESS_TOKEN", "access_token"),
         ("KOTAK_MOBILE", "mobile_number"),
@@ -111,26 +75,6 @@ def _load_saved_kotak_creds() -> dict[str, str]:
         if val:
             creds[key] = val
     return creds
-
-
-def _save_kotak_creds(access_token: str, mobile: str, ucc: str, mpin: str, totp_secret: str = "") -> None:
-    try:
-        KOTAK_CREDS_FILE.write_text(
-            json.dumps(
-                {
-                    "access_token": access_token,
-                    "mobile_number": mobile,
-                    "ucc": ucc,
-                    "mpin": mpin,
-                    "totp_secret": totp_secret,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        os.chmod(KOTAK_CREDS_FILE, 0o600)
-    except OSError:
-        pass
 
 
 def _prompt_choice(prompt: str, choices: list[str], default: str) -> str:
@@ -161,10 +105,10 @@ def _prompt_int(prompt: str, default: int, minimum: int = 1) -> int:
 
 
 def _prompt_indmoney_token(force_prompt: bool = False) -> str:
-    """Load saved INDstocks token automatically, or prompt once on CLI."""
-    saved_token = None if force_prompt else _load_saved_token()
+    """Load INDstocks token from .env, or prompt on CLI."""
+    saved_token = "" if force_prompt else os.environ.get("INDSTOCKS_ACCESS_TOKEN", "").strip()
     if saved_token:
-        print("Using saved/env INDstocks access token (pass --prompt-creds to change).")
+        print("Loaded INDstocks access token from .env.")
         return saved_token
 
     access_token = ""
@@ -172,56 +116,33 @@ def _prompt_indmoney_token(force_prompt: bool = False) -> str:
         access_token = getpass.getpass("Enter INDstocks API Access Token (hidden): ").strip()
         if not access_token:
             print("Access token cannot be empty.")
-
-    save_choice = _prompt_choice(
-        f"Save token to {CREDS_FILE} (0600) so you don't have to re-enter?",
-        ["yes", "no"],
-        "yes",
-    )
-    if save_choice == "yes":
-        _save_token(access_token)
-
     return access_token
 
 
 def _prompt_kotak_creds(force_prompt: bool = False) -> dict[str, str]:
-    """Load saved Kotak Neo credentials automatically, or prompt once on CLI."""
+    """Load Kotak Neo credentials from .env, or prompt on CLI."""
     from bot.kotak_neo_api import KOTAK_SESSION_FILE, generate_totp
 
     saved = {} if force_prompt else _load_saved_kotak_creds()
-    if all(saved.get(k) for k in ("access_token", "mobile_number", "ucc", "mpin")):
-        print(f"Using saved Kotak Neo credentials (UCC={saved['ucc']}; pass --prompt-creds to change).")
-        access_token = saved["access_token"]
-        mobile = saved["mobile_number"]
-        ucc = saved["ucc"]
-        mpin = saved["mpin"]
-        totp_secret = saved.get("totp_secret", "")
+    access_token = saved.get("access_token", "")
+    mobile = saved.get("mobile_number", "")
+    ucc = saved.get("ucc", "")
+    mpin = saved.get("mpin", "")
+    totp_secret = saved.get("totp_secret", "")
+
+    if all((access_token, mobile, ucc, mpin)):
+        print(f"Loaded Kotak Neo credentials from .env (UCC={ucc}).")
     else:
-        access_token = saved.get("access_token", "")
         if access_token:
-            print("Loaded Kotak Neo Consumer Key from local config.")
+            print("Loaded Kotak Neo Consumer Key from .env.")
         while not access_token:
             access_token = getpass.getpass("Enter Kotak Neo Consumer Key / Access Token (hidden): ").strip()
-        mobile = ""
         while not mobile:
             mobile = input("Enter Kotak Neo Registered Mobile (e.g. +9198XXXXXXXX): ").strip()
-        ucc = ""
         while not ucc:
             ucc = input("Enter Kotak Neo UCC (Client Code): ").strip()
-        mpin = ""
         while not mpin:
             mpin = getpass.getpass("Enter Kotak Neo 6-digit MPIN (hidden): ").strip()
-        totp_secret = getpass.getpass(
-            "Optional: Enter Kotak TOTP Base32 Secret for auto-login (or press Enter to skip): "
-        ).strip()
-
-        save_choice = _prompt_choice(
-            f"Save Kotak Neo credentials to {KOTAK_CREDS_FILE} (0600) so you don't login each time?",
-            ["yes", "no"],
-            "yes",
-        )
-        if save_choice == "yes":
-            _save_kotak_creds(access_token, mobile, ucc, mpin, totp_secret)
 
     totp = saved.get("totp", "")
     if not totp and totp_secret:

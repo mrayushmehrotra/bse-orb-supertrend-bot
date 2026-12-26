@@ -20,9 +20,10 @@ class TestKotakNeo(unittest.TestCase):
 
     def test_preopen_defaults_to_kotak_neo(self) -> None:
         with (
-            patch("builtins.input", side_effect=["", "dual", "+919876543210", "UCC123", "no", "123456", "yes"]),
-            patch("getpass.getpass", side_effect=["consumer_key_abc", "654321", ""]),
+            patch("builtins.input", side_effect=["", "dual", "+919876543210", "UCC123", "123456", "yes"]),
+            patch("getpass.getpass", side_effect=["consumer_key_abc", "654321"]),
             patch("bot.config._load_saved_kotak_creds", return_value={}),
+            patch("bot.config.load_dotenv"),
         ):
             cfgs = load_configs_interactive([])
             self.assertEqual(len(cfgs), 2)
