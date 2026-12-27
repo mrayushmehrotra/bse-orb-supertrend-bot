@@ -30,6 +30,7 @@ class Position:
     entry_time_ist: str
     trailing_sl: float
     entry_ts: int
+    target_price: float | None = None
 
 
 @dataclass(frozen=True)
@@ -38,12 +39,14 @@ class ORBLevels:
 
     high: float
     low: float
+    open_price: float
     candle_count: int
 
     @property
     def range_pct(self) -> float:
-        """Opening range width as a percentage of OR low."""
-        return ((self.high - self.low) / self.low) * 100.0 if self.low > 0 else 0.0
+        """OR_PCT = (OR_HIGH - OR_LOW) / Open_09:15 * 100."""
+        denom = self.open_price if self.open_price > 0 else self.low
+        return ((self.high - self.low) / denom) * 100.0 if denom > 0 else 0.0
 
 
 def compute_orb_levels(
@@ -64,6 +67,7 @@ def compute_orb_levels(
     return ORBLevels(
         high=max(c.high for c in orb_candles),
         low=min(c.low for c in orb_candles),
+        open_price=orb_candles[0].open,
         candle_count=len(orb_candles),
     )
 
@@ -111,7 +115,7 @@ class ORBSupertrendStrategy:
         cutoff_dt = session_date.replace(hour=hh, minute=mm, second=0, microsecond=0)
         return candle_ts < int(cutoff_dt.timestamp())
 
-    def _calculate_order_qty(self, ref_price: float) -> int:
+    def _calculate_order_qty(self, ref_price: float, initial_sl: float | None = None) -> int:
         if self.config.qty is not None and self.config.qty > 0:
             return self.config.qty
         available_capital = max(0.0, self.ledger.current_capital_inr)
@@ -126,8 +130,8 @@ class ORBSupertrendStrategy:
         buying_power = available_capital * max(1.0, self.config.leverage)
         if ref_price <= 0:
             return 0
-        qty = int(buying_power // ref_price)
-        if qty < 1:
+        max_afford_qty = int(buying_power // ref_price)
+        if max_afford_qty < 1:
             logger.warning(
                 "[%s] Insufficient buying power INR %.2f (Wallet INR %.2f x %gx) for 1 share @ %.2f; skipping trade.",
                 self.instrument.trading_symbol,
@@ -137,7 +141,14 @@ class ORBSupertrendStrategy:
                 ref_price,
             )
             return 0
-        return qty
+
+        if self.config.max_risk_pct is not None and initial_sl is not None:
+            risk_per_share = abs(ref_price - initial_sl)
+            if risk_per_share > 0:
+                risk_cap_qty = max(1, int((available_capital * (self.config.max_risk_pct / 100.0)) // risk_per_share))
+                return min(max_afford_qty, risk_cap_qty)
+
+        return max_afford_qty
 
     def _sync_open_position_ledger(self, ltp: float | None = None) -> None:
         if self.position is None:
@@ -223,16 +234,19 @@ class ORBSupertrendStrategy:
     def _open_position(self, side: str, candle: Candle, st: SupertrendPoint) -> None:
         assert self.orb_levels is not None
         txn_type = "BUY" if side == "LONG" else "SELL"
-        qty = self._calculate_order_qty(candle.close)
-        if qty < 1:
-            return
         orb_mid = (self.orb_levels.high + self.orb_levels.low) / 2.0
-        if self.config.initial_sl_mode == "or_midpoint":
+        if self.config.initial_sl_mode == "or_boundary":
+            init_sl = self.orb_levels.low if side == "LONG" else self.orb_levels.high
+        elif self.config.initial_sl_mode == "or_midpoint":
             init_sl = orb_mid
         elif side == "LONG":
             init_sl = st.supertrend if st.direction == 1 else self.orb_levels.low
         else:
             init_sl = st.supertrend if st.direction == -1 else self.orb_levels.high
+
+        qty = self._calculate_order_qty(candle.close, init_sl)
+        if qty < 1:
+            return
 
         res = self.broker.execute_order(
             instrument=self.instrument,
@@ -242,6 +256,15 @@ class ORBSupertrendStrategy:
             ref_price=candle.close,
             reason=f"{self.config.orb_minutes}m ORB {side} breakout (close={candle.close:.2f})",
         )
+        risk = abs(res.fill_price - init_sl)
+        target_price: float | None = None
+        if self.config.rr_target is not None and risk > 0:
+            target_price = (
+                res.fill_price + self.config.rr_target * risk
+                if side == "LONG"
+                else res.fill_price - self.config.rr_target * risk
+            )
+
         trade_id = f"TRD-{uuid.uuid4().hex[:8].upper()}"
         self.position = Position(
             trade_id=trade_id,
@@ -251,12 +274,13 @@ class ORBSupertrendStrategy:
             entry_time_ist=res.timestamp_ist,
             trailing_sl=init_sl,
             entry_ts=candle.ts,
+            target_price=target_price,
         )
         self.trades_today += 1
         self._sync_open_position_ledger(res.fill_price)
         margin_used = (res.fill_price * qty) / max(1.0, self.config.leverage)
         logger.info(
-            "Opened %s %s:%s qty=%d (Margin=INR %.2f, %gx) @ %.2f | Initial Trailing SL=%.2f (ST(10,3)=%.2f dir=%d)",
+            "Opened %s %s:%s qty=%d (Margin=INR %.2f, %gx) @ %.2f | SL=%.2f | TP=%s",
             side,
             self.instrument.exchange,
             self.instrument.trading_symbol,
@@ -265,20 +289,28 @@ class ORBSupertrendStrategy:
             self.config.leverage,
             res.fill_price,
             init_sl,
-            st.supertrend,
-            st.direction,
+            f"{target_price:.2f}" if target_price is not None else "Supertrend Trail",
         )
 
     def check_intrabar_sl(self, ltp: float) -> None:
-        """Check live LTP against trailing SL between 5m candle closes."""
+        """Check live LTP against SL and fixed R:R Target between 5m candle closes."""
         if self.position is None:
             return
-        if self.position.side == "LONG" and ltp <= self.position.trailing_sl:
-            self._close_position(ltp, f"Intrabar Trailing SL hit (LTP={ltp:.2f} <= SL={self.position.trailing_sl:.2f})")
-        elif self.position.side == "SHORT" and ltp >= self.position.trailing_sl:
-            self._close_position(ltp, f"Intrabar Trailing SL hit (LTP={ltp:.2f} >= SL={self.position.trailing_sl:.2f})")
+        pos = self.position
+        if pos.side == "LONG":
+            if ltp <= pos.trailing_sl:
+                self._close_position(ltp, f"Intrabar SL hit (LTP={ltp:.2f} <= SL={pos.trailing_sl:.2f})")
+            elif pos.target_price is not None and ltp >= pos.target_price:
+                self._close_position(ltp, f"Intrabar 1:{self.config.rr_target:g} TP hit (LTP={ltp:.2f} >= TP={pos.target_price:.2f})")
+            else:
+                self._sync_open_position_ledger(ltp)
         else:
-            self._sync_open_position_ledger(ltp)
+            if ltp >= pos.trailing_sl:
+                self._close_position(ltp, f"Intrabar SL hit (LTP={ltp:.2f} >= SL={pos.trailing_sl:.2f})")
+            elif pos.target_price is not None and ltp <= pos.target_price:
+                self._close_position(ltp, f"Intrabar 1:{self.config.rr_target:g} TP hit (LTP={ltp:.2f} <= TP={pos.target_price:.2f})")
+            else:
+                self._sync_open_position_ledger(ltp)
 
     def check_square_off(self, now_ist: datetime, ref_price: float) -> bool:
         """Square off open intraday position at configured square_off_time."""
@@ -360,9 +392,20 @@ class ORBSupertrendStrategy:
             if st is None:
                 continue
 
-            # 1. Manage open position & trail SL with Supertrend(10, 3)
+            # 1. Manage open position (Fixed R:R intrabar SL/TP OR Supertrend trail)
             if self.position is not None:
-                if self.position.side == "LONG":
+                if self.config.rr_target is not None and self.position.target_price is not None:
+                    if self.position.side == "LONG":
+                        if candle.low <= self.position.trailing_sl:
+                            self._close_position(self.position.trailing_sl, "SL hit (intrabar low)")
+                        elif candle.high >= self.position.target_price:
+                            self._close_position(self.position.target_price, f"Fixed 1:{self.config.rr_target:g} TP hit (intrabar high)")
+                    else:
+                        if candle.high >= self.position.trailing_sl:
+                            self._close_position(self.position.trailing_sl, "SL hit (intrabar high)")
+                        elif candle.low <= self.position.target_price:
+                            self._close_position(self.position.target_price, f"Fixed 1:{self.config.rr_target:g} TP hit (intrabar low)")
+                elif self.position.side == "LONG":
                     if st.direction == 1 and st.supertrend > self.position.trailing_sl:
                         self.position.trailing_sl = st.supertrend
                         self._sync_open_position_ledger(candle.close)

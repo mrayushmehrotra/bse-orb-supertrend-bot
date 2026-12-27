@@ -16,7 +16,7 @@ BrokerProvider = Literal["kotak_neo", "indmoney"]
 ModeType = Literal["paper", "live"]
 ProductType = Literal["INTRADAY", "CNC"]
 DirectionType = Literal["BOTH", "LONG_ONLY", "SHORT_ONLY"]
-InitialSLType = Literal["supertrend", "or_midpoint"]
+InitialSLType = Literal["supertrend", "or_midpoint", "or_boundary"]
 
 DEFAULT_PAPER_CAPITAL_INR = 10_000.0
 DEFAULT_STOCK_SYMBOL = "BSE"
@@ -47,6 +47,8 @@ class BotConfig:
     supertrend_period: int = 10
     supertrend_multiplier: float = 3.0
     initial_sl_mode: InitialSLType = "supertrend"
+    rr_target: float | None = None  # e.g. 2.0 for fixed 1:2 R:R target (disables Supertrend trail)
+    max_risk_pct: float | None = None  # e.g. 2.0 for max 2% equity risk cap per trade
     entry_cutoff_time: str | None = None
     min_or_pct: float = 0.0
     max_or_pct: float | None = None
@@ -187,6 +189,35 @@ def _apply_broker_creds(cfg: BotConfig, broker_provider: BrokerProvider, creds: 
     return cfg
 
 
+def build_nse_1to2_preset(
+    access_token: str,
+    symbol: str,
+    *,
+    mode: ModeType = "paper",
+) -> BotConfig:
+    """60m ORB (09:15-10:15) + Fixed 1:2 R:R | OR 0.5%-3.0% | Cutoff 13:30 | 5x MIS + 2% risk cap."""
+    return BotConfig(
+        mode=mode,
+        access_token=access_token,
+        symbol=symbol.upper(),
+        qty=None,
+        capital_inr=DEFAULT_PAPER_CAPITAL_INR,
+        leverage=5.0,
+        product="INTRADAY",
+        direction="BOTH",
+        orb_minutes=60,
+        timeframe_minutes=5,
+        initial_sl_mode="or_boundary",
+        rr_target=2.0,
+        max_risk_pct=2.0,
+        entry_cutoff_time="13:30",
+        min_or_pct=0.5,
+        max_or_pct=3.0,
+        max_trades_per_day=1,
+        square_off_time="15:15",
+    )
+
+
 def build_adanipower_live_preset(access_token: str, *, mode: ModeType = "live") -> BotConfig:
     """ADANIPOWER 30m ORB + 5m Supertrend(10,3) | 12:30 cutoff | OR <= 2.5% | 7k @ 5x MIS."""
     return BotConfig(
@@ -282,10 +313,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--orb-minutes", type=int, default=60, help="Opening range duration in minutes (e.g. 30 or 60)")
     parser.add_argument(
         "--initial-sl",
-        choices=["supertrend", "or_midpoint"],
+        choices=["supertrend", "or_midpoint", "or_boundary"],
         default="supertrend",
-        help="Initial SL mode: supertrend or or_midpoint (default: supertrend)",
+        help="Initial SL mode: supertrend, or_midpoint, or or_boundary (default: supertrend)",
     )
+    parser.add_argument("--rr-target", type=float, default=None, help="Fixed R:R target (e.g. 2.0 for 1:2 R:R)")
+    parser.add_argument("--max-risk-pct", type=float, default=None, help="Max equity risk %% per trade (e.g. 2.0)")
     parser.add_argument("--entry-cutoff", default=None, help="Cutoff IST HH:MM for new entries (e.g. 12:30 or 13:30)")
     parser.add_argument("--min-or-pct", type=float, default=0.0, help="Minimum OR range %% filter (default: 0.0)")
     parser.add_argument("--max-or-pct", type=float, default=None, help="Maximum OR range %% filter (e.g. 2.5 or 3.0)")
@@ -443,6 +476,8 @@ def load_configs_interactive(argv: list[str] | None = None) -> list[BotConfig]:
         direction=direction,
         orb_minutes=max(5, int(args.orb_minutes)),
         initial_sl_mode=args.initial_sl,  # type: ignore[arg-type]
+        rr_target=float(args.rr_target) if args.rr_target is not None else None,
+        max_risk_pct=float(args.max_risk_pct) if args.max_risk_pct is not None else None,
         entry_cutoff_time=args.entry_cutoff,
         min_or_pct=max(0.0, float(args.min_or_pct)),
         max_or_pct=float(args.max_or_pct) if args.max_or_pct is not None else None,

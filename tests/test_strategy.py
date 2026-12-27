@@ -286,6 +286,53 @@ class TestORBStrategy(unittest.TestCase):
         strat_low.on_candles(candles, now_ist=session + timedelta(minutes=6))
         self.assertIsNone(strat_low.position)
 
+    def test_nse_60m_orb_fixed_1_to_2_rr_and_2pct_risk_cap(self) -> None:
+        session = datetime(2026, 12, 24, 10, 15, tzinfo=IST)
+        candles = _make_session_candles(session)[:20]
+        today_open = session.replace(hour=9, minute=15, second=0, microsecond=0)
+        # 60m ORB: Open_09:15 = 100.0, OR_LOW = 99.0, OR_HIGH = 101.0 -> OR_PCT = 2.0%
+        for i in range(12):
+            ts = int((today_open + timedelta(minutes=5 * i)).timestamp())
+            candles.append(Candle(ts=ts, open=100.0, high=101.0, low=99.0, close=100.5))
+
+        cfg = BotConfig(
+            mode="paper",
+            access_token="dummy",
+            symbol="HINDPETRO",
+            capital_inr=10_000.0,
+            leverage=5.0,
+            orb_minutes=60,
+            initial_sl_mode="or_boundary",
+            rr_target=2.0,
+            max_risk_pct=2.0,
+            entry_cutoff_time="13:30",
+            min_or_pct=0.5,
+            max_or_pct=3.0,
+            max_trades_per_day=1,
+            log_dir=self.log_dir,
+        )
+        strat = ORBSupertrendStrategy(cfg, self.instrument, self.broker)
+
+        # 10:15 breakout at 102.0 -> SL=99.0, Risk=3.0, TP = 102 + 2*3 = 108.0
+        # 5x afford = 50000 // 102 = 490; 2% risk cap = 200 // 3 = 66 -> qty = 66
+        t_1015 = int(session.timestamp())
+        candles.append(Candle(ts=t_1015, open=100.8, high=102.2, low=100.5, close=102.0))
+        strat.on_candles(candles, now_ist=session + timedelta(minutes=6))
+
+        self.assertIsNotNone(strat.position)
+        assert strat.position is not None
+        self.assertEqual(strat.position.qty, 66)
+        self.assertEqual(strat.position.trailing_sl, 99.0)
+        self.assertEqual(strat.position.target_price, 108.0)
+        self.assertAlmostEqual(strat.orb_levels.range_pct, 2.0, places=2)  # type: ignore[union-attr]
+
+        # 10:20 bar hits TP 108.0 intrabar (even if close is lower at 106.5)
+        t_1020 = int((session + timedelta(minutes=5)).timestamp())
+        candles.append(Candle(ts=t_1020, open=102.0, high=108.5, low=101.8, close=106.5))
+        strat.on_candles(candles, now_ist=session + timedelta(minutes=11))
+        self.assertIsNone(strat.position)
+        self.assertGreater(strat.realized_pnl, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
