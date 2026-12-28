@@ -316,11 +316,14 @@ class KotakNeoClient:
         start_ms: int,
         end_ms: int,
     ) -> list[Candle]:
-        """Fetch 5m warmup candles + fold in live Kotak Neo LTP ticks into the active 5m bar."""
-        tf_min = int("".join(ch for ch in interval if ch.isdigit()) or "5")
+        """Fetch 5m/daily warmup candles + fold in live Kotak Neo LTP ticks into the active bar."""
+        is_daily = interval.lower() in ("1day", "1d", "day", "daily")
+        tf_min = 1440 if is_daily else int("".join(ch for ch in interval if ch.isdigit()) or "5")
         tf_sec = tf_min * 60
+        yf_interval = "1d" if is_daily else f"{tf_min}m"
+        yf_range = "3mo" if is_daily else "5d"
 
-        # 1. Warmup from Yahoo Finance public 5m chart (no API key needed)
+        # 1. Warmup from Yahoo Finance public chart (no API key needed)
         sym = self._yf_symbol_map.get(scrip_code) or (scrip_code.split("_", 1)[1] if "_" in scrip_code else scrip_code)
         suffix = ".BO" if scrip_code.startswith("BSE_") else ".NS"
         bars = self._live_bars.setdefault(scrip_code, {})
@@ -331,7 +334,7 @@ class KotakNeoClient:
             try:
                 r = self.session.get(
                     f"https://query1.finance.yahoo.com/v8/finance/chart/{yf_sym}",
-                    params={"interval": f"{tf_min}m", "range": "5d"},
+                    params={"interval": yf_interval, "range": yf_range},
                     headers={"User-Agent": "Mozilla/5.0"},
                     timeout=10,
                 )
@@ -397,7 +400,13 @@ class KotakNeoClient:
     ) -> dict[str, Any]:
         """Place an equity order via Kotak Neo /quick/order/rule/ms/place."""
         exch_seg = "bse_cm" if exchange.upper() == "BSE" else "nse_cm"
-        kotak_prod = "MIS" if product.upper() == "INTRADAY" else "CNC"
+        prod_upper = product.upper()
+        if prod_upper == "INTRADAY":
+            kotak_prod = "MIS"
+        elif prod_upper == "MTF":
+            kotak_prod = "MTF"
+        else:
+            kotak_prod = "CNC"
         kotak_otype = "MKT" if order_type.upper() == "MARKET" else "L"
         kotak_txn = "B" if txn_type.upper() == "BUY" else "S"
 

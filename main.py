@@ -1,4 +1,4 @@
-"""Entrypoint for the ORB (5m TF) + Supertrend(10, 3) trading bot (Kotak Neo / INDmoney)."""
+"""Entrypoint for the ADANIPOWER MTF 4x BTST-2 trading bot (Kotak Neo / INDmoney)."""
 
 from __future__ import annotations
 
@@ -11,10 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from bot.broker import Broker, LiveBroker, PaperBroker
-from bot.config import BotConfig, load_configs_interactive
 from bot.indstocks_api import INDstocksClient
 from bot.kotak_neo_api import KotakNeoClient
-from bot.strategy import run_bot_loop
 
 
 def setup_logging(log_dir: Path) -> None:
@@ -45,7 +43,7 @@ def setup_logging(log_dir: Path) -> None:
     root.addHandler(file_handler)
 
 
-def _build_client(config: BotConfig) -> Any:
+def _build_client(config: Any) -> Any:
     if config.broker_provider == "kotak_neo":
         return KotakNeoClient(
             access_token=config.access_token,
@@ -63,7 +61,7 @@ def _build_client(config: BotConfig) -> Any:
     )
 
 
-def _build_broker(config: BotConfig, client: Any) -> Broker:
+def _build_broker(config: Any, client: Any) -> Broker:
     if config.mode == "live":
         return LiveBroker(
             client=client,
@@ -77,61 +75,26 @@ def _build_broker(config: BotConfig, client: Any) -> Broker:
 
 
 def main() -> int:
-    """Run one or multiple ORB trading bots concurrently."""
-    configs = load_configs_interactive()
-    setup_logging(configs[0].log_dir)
+    """Run the ADANIPOWER MTF 4x BTST-2 bot (Indian ORB strategies disabled)."""
+    from bot.btst import run_btst_loop
+    from btst_bot import load_btst_config_interactive
 
-    client = _build_client(configs[0])
-
-    if len(configs) == 1:
-        broker = _build_broker(configs[0], client)
-        run_bot_loop(config=configs[0], client=client, broker=broker)
-        return 0
+    cfg = load_btst_config_interactive()
+    setup_logging(cfg.log_dir)
+    client = _build_client(cfg)
+    broker = _build_broker(cfg, client)
 
     stop_event = threading.Event()
     logger = logging.getLogger(__name__)
 
     def _handle_stop(signum: int, _frame: object) -> None:
-        logger.info("Received signal %d, stopping all bots gracefully...", signum)
+        logger.info("Received signal %d, stopping BTST bot gracefully...", signum)
         stop_event.set()
 
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
 
-    threads: list[threading.Thread] = []
-    for cfg in configs:
-        if cfg.auto_wallet_mode:
-            funds = client.get_available_funds()
-            if funds is not None and funds >= cfg.bse_live_min_wallet:
-                cfg.mode = "live"
-                logger.info(
-                    "[Wallet Check] Available=INR %.2f >= INR %.2f -> %s will trade LIVE.",
-                    funds,
-                    cfg.bse_live_min_wallet,
-                    cfg.symbol,
-                )
-            else:
-                cfg.mode = "paper"
-                logger.info(
-                    "[Wallet Check] Available=%s (< INR %.2f) -> %s will run in PAPER mode (ADANIPOWER remains LIVE).",
-                    f"INR {funds:.2f}" if funds is not None else "Unknown",
-                    cfg.bse_live_min_wallet,
-                    cfg.symbol,
-                )
-
-        broker = _build_broker(cfg, client)
-        t = threading.Thread(
-            target=run_bot_loop,
-            kwargs={"config": cfg, "client": client, "broker": broker, "stop_event": stop_event},
-            name=f"{cfg.mode}-{cfg.symbol}",
-            daemon=False,
-        )
-        t.start()
-        threads.append(t)
-
-    for t in threads:
-        t.join()
-
+    run_btst_loop(config=cfg, client=client, broker=broker, stop_event=stop_event)
     return 0
 
 
