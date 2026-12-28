@@ -68,26 +68,46 @@ def _build_broker(config: Any, client: Any) -> Broker:
 
 
 def main() -> int:
-    """Run the ADANIPOWER MTF 4x BTST-2 bot (Indian ORB strategies disabled)."""
+    """Run ADANIPOWER + BEL MTF 4x BTST-2 bots on Kotak Neo (Indian ORB disabled)."""
     from bot.btst import run_btst_loop
-    from btst_bot import load_btst_config_interactive
+    from btst_bot import load_btst_configs_interactive
 
-    cfg = load_btst_config_interactive()
-    setup_logging(cfg.log_dir)
-    client = _build_client(cfg)
-    broker = _build_broker(cfg, client)
+    configs = load_btst_configs_interactive()
+    setup_logging(configs[0].log_dir)
+    client = _build_client(configs[0])
 
     stop_event = threading.Event()
+    order_lock = threading.Lock()
     logger = logging.getLogger(__name__)
 
     def _handle_stop(signum: int, _frame: object) -> None:
-        logger.info("Received signal %d, stopping BTST bot gracefully...", signum)
+        logger.info("Received signal %d, stopping BTST bots gracefully...", signum)
         stop_event.set()
 
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
 
-    run_btst_loop(config=cfg, client=client, broker=broker, stop_event=stop_event)
+    threads: list[threading.Thread] = []
+    for cfg in configs:
+        broker = _build_broker(cfg, client)
+        t = threading.Thread(
+            target=run_btst_loop,
+            kwargs={
+                "config": cfg,
+                "client": client,
+                "broker": broker,
+                "stop_event": stop_event,
+                "order_lock": order_lock,
+            },
+            name=f"{cfg.mode}-{cfg.symbol}",
+            daemon=False,
+        )
+        t.start()
+        threads.append(t)
+
+    for t in threads:
+        t.join()
+
     return 0
 
 

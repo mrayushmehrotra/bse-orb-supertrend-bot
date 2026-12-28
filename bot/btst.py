@@ -34,6 +34,7 @@ class BtstConfig:
     product: str = "MTF"
     leverage: float = 4.0
     capital_inr: float = 10_000.0
+    capital_fraction: float = 1.0
     sma_period: int = 20
     min_ibs: float = 0.75
     entry_start: dtime = dtime(15, 20)
@@ -188,15 +189,15 @@ def _fetch_daily_with_today(
 
 
 def _resolve_wallet_funds(config: BtstConfig, client: Any, ledger: TradeLedger) -> float:
-    """Fetch live available funds in LIVE mode, or paper ledger equity in PAPER mode."""
+    """Fetch allocated funds: live wallet * capital_fraction in LIVE mode, or paper ledger equity."""
     if config.mode == "live":
         try:
             funds = client.get_available_funds()
             if funds is not None and funds > 0:
-                return float(funds)
+                return float(funds) * config.capital_fraction
         except Exception as exc:
             logger.warning("Failed to fetch live funds (%s); using configured capital %.2f", exc, config.capital_inr)
-        return config.capital_inr
+        return config.capital_inr * config.capital_fraction
     return max(0.0, ledger.current_capital_inr)
 
 
@@ -348,24 +349,27 @@ def run_btst_loop(
     client: Any,
     broker: Broker,
     stop_event: threading.Event | None = None,
+    order_lock: threading.Lock | None = None,
 ) -> None:
-    """Continuously poll and manage the ADANIPOWER MTF 4x BTST-2 position."""
+    """Continuously poll and manage an MTF 4x BTST-2 position."""
     instrument = client.resolve_instrument(config.symbol)
     ledger = TradeLedger(
         log_dir=config.log_dir,
         mode=config.mode,
         symbol=f"{instrument.trading_symbol}_BTST",
-        starting_capital_inr=config.capital_inr,
+        starting_capital_inr=config.capital_inr * config.capital_fraction,
     )
-    state_path = config.log_dir / f"{config.mode.lower()}_adanipower_btst_state.json"
+    safe_sym = "".join(ch for ch in instrument.trading_symbol.lower() if ch.isalnum() or ch in ("_", "-"))
+    state_path = config.log_dir / f"{config.mode.lower()}_{safe_sym}_btst_state.json"
     state = BtstStateStore(state_path)
 
     logger.info(
-        "Started %s BTST-2 Bot | Symbol=%s | Product=%s (%.1fx) | Entry=%s-%s | Exit=%s-%s",
+        "Started %s BTST-2 Bot | Symbol=%s | Product=%s (%.1fx, %.0f%% wallet) | Entry=%s-%s | Exit=%s-%s",
         config.mode.upper(),
         instrument.scrip_code,
         config.product,
         config.leverage,
+        config.capital_fraction * 100.0,
         config.entry_start.strftime("%H:%M"),
         config.entry_end.strftime("%H:%M"),
         config.exit_start.strftime("%H:%M"),
@@ -376,15 +380,27 @@ def run_btst_loop(
         try:
             now = datetime.now(IST)
             if now.weekday() < 5:
-                step_btst_once(
-                    config=config,
-                    client=client,
-                    broker=broker,
-                    instrument=instrument,
-                    ledger=ledger,
-                    state=state,
-                    now_ist=now,
-                )
+                if order_lock is not None:
+                    with order_lock:
+                        step_btst_once(
+                            config=config,
+                            client=client,
+                            broker=broker,
+                            instrument=instrument,
+                            ledger=ledger,
+                            state=state,
+                            now_ist=now,
+                        )
+                else:
+                    step_btst_once(
+                        config=config,
+                        client=client,
+                        broker=broker,
+                        instrument=instrument,
+                        ledger=ledger,
+                        state=state,
+                        now_ist=now,
+                    )
         except Exception as exc:
-            logger.exception("Error in BTST loop: %s", exc)
+            logger.exception("Error in BTST loop (%s): %s", config.symbol, exc)
         time.sleep(config.poll_interval_sec)

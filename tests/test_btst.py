@@ -128,3 +128,43 @@ def test_kotak_neo_place_order_supports_mtf():
     assert res["order_id"] == "MTF123"
     posted_data = client.session.post.call_args.kwargs["data"]["jData"]
     assert '"pc": "MTF"' in posted_data
+
+
+def test_bel_dual_capital_fraction_sizing(tmp_path: Path):
+    bars = _make_daily_bars(19, 400.0)
+    day1 = datetime(2026, 12, 24, 15, 22, tzinfo=IST)
+
+    class StubBELClient:
+        def get_ltp(self, _scrip: str) -> float:
+            return 415.0
+
+        def get_available_funds(self) -> float:
+            return 10_000.0
+
+        def get_historical_candles(self, _scrip: str, interval: str, _s: int, _e: int) -> list[Candle]:
+            if interval == "1day":
+                return bars
+            return [Candle(ts=int(day1.replace(hour=9, minute=15).timestamp()), open=405.0, high=416.0, low=404.0, close=415.0)]
+
+    client = StubBELClient()
+    inst = InstrumentInfo(exchange="NSE", security_id="383", trading_symbol="BEL")
+    cfg = BtstConfig(
+        mode="paper",
+        symbol="NSE:BEL",
+        capital_inr=10_000.0,
+        capital_fraction=0.5,
+        leverage=4.0,
+        product="MTF",
+        log_dir=tmp_path,
+    )
+    broker = PaperBroker(client=client, log_dir=tmp_path)
+    ledger = TradeLedger(log_dir=tmp_path, mode="paper", symbol="BEL_BTST", starting_capital_inr=5_000.0)
+    state = BtstStateStore(tmp_path / "bel_state.json")
+
+    action = step_btst_once(
+        config=cfg, client=client, broker=broker, instrument=inst, ledger=ledger, state=state, now_ist=day1
+    )
+    assert action == "ENTERED"
+    assert state.open_position is not None
+    # 50% of 10k = 5,000 * 4x = 20,000 / 415 = 48 shares
+    assert state.open_position["qty"] == int((5_000.0 * 4.0) // 415.0)
