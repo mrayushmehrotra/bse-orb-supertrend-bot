@@ -68,46 +68,32 @@ def _build_broker(config: Any, client: Any) -> Broker:
 
 
 def main() -> int:
-    """Run ADANIPOWER + BEL MTF 4x BTST-2 bots on Kotak Neo (Indian ORB disabled)."""
-    from bot.btst import run_btst_loop
+    """Run ADANIPOWER (1st choice) -> BEL (fallback) MTF 4x BTST-2 bot on Kotak Neo."""
+    from bot.btst import run_btst_priority_loop
     from btst_bot import load_btst_configs_interactive
 
     configs = load_btst_configs_interactive()
     setup_logging(configs[0].log_dir)
     client = _build_client(configs[0])
+    broker = _build_broker(configs[0], client)
 
     stop_event = threading.Event()
-    order_lock = threading.Lock()
     logger = logging.getLogger(__name__)
 
     def _handle_stop(signum: int, _frame: object) -> None:
-        logger.info("Received signal %d, stopping BTST bots gracefully...", signum)
+        logger.info("Received signal %d, stopping Priority BTST bot gracefully...", signum)
         stop_event.set()
 
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
 
-    threads: list[threading.Thread] = []
-    for cfg in configs:
-        broker = _build_broker(cfg, client)
-        t = threading.Thread(
-            target=run_btst_loop,
-            kwargs={
-                "config": cfg,
-                "client": client,
-                "broker": broker,
-                "stop_event": stop_event,
-                "order_lock": order_lock,
-            },
-            name=f"{cfg.mode}-{cfg.symbol}",
-            daemon=False,
-        )
-        t.start()
-        threads.append(t)
-
-    for t in threads:
-        t.join()
-
+    run_btst_priority_loop(
+        primary_cfg=configs[0],
+        fallback_cfg=configs[1],
+        client=client,
+        broker=broker,
+        stop_event=stop_event,
+    )
     return 0
 
 

@@ -404,3 +404,128 @@ def run_btst_loop(
         except Exception as exc:
             logger.exception("Error in BTST loop (%s): %s", config.symbol, exc)
         time.sleep(config.poll_interval_sec)
+
+
+def step_btst_priority_once(
+    *,
+    primary_cfg: BtstConfig,
+    fallback_cfg: BtstConfig,
+    client: Any,
+    broker: Broker,
+    primary_inst: InstrumentInfo,
+    fallback_inst: InstrumentInfo,
+    ledger: TradeLedger,
+    primary_state: BtstStateStore,
+    fallback_state: BtstStateStore,
+    now_ist: datetime | None = None,
+) -> tuple[str, str]:
+    """Run one priority BTST-2 cycle: ADANIPOWER 1st choice, BEL only if ADANIPOWER doesn't enter."""
+    now = now_ist or datetime.now(IST)
+
+    # 1. Handle any overnight exit on either symbol first
+    act1 = "IDLE"
+    act2 = "IDLE"
+    if primary_state.open_position is not None:
+        act1 = step_btst_once(
+            config=primary_cfg,
+            client=client,
+            broker=broker,
+            instrument=primary_inst,
+            ledger=ledger,
+            state=primary_state,
+            now_ist=now,
+        )
+        return act1, "SKIPPED_PRIMARY_OPEN"
+
+    if fallback_state.open_position is not None:
+        act2 = step_btst_once(
+            config=fallback_cfg,
+            client=client,
+            broker=broker,
+            instrument=fallback_inst,
+            ledger=ledger,
+            state=fallback_state,
+            now_ist=now,
+        )
+        return "SKIPPED_FALLBACK_OPEN", act2
+
+    # 2. Both flat -> try primary (ADANIPOWER) first
+    act1 = step_btst_once(
+        config=primary_cfg,
+        client=client,
+        broker=broker,
+        instrument=primary_inst,
+        ledger=ledger,
+        state=primary_state,
+        now_ist=now,
+    )
+    if act1 == "ENTERED" or primary_state.open_position is not None:
+        return act1, "SKIPPED_PRIMARY_WON"
+
+    # 3. Primary did not enter -> try fallback (BEL)
+    act2 = step_btst_once(
+        config=fallback_cfg,
+        client=client,
+        broker=broker,
+        instrument=fallback_inst,
+        ledger=ledger,
+        state=fallback_state,
+        now_ist=now,
+    )
+    return act1, act2
+
+
+def run_btst_priority_loop(
+    *,
+    primary_cfg: BtstConfig,
+    fallback_cfg: BtstConfig,
+    client: Any,
+    broker: Broker,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Continuously run priority BTST-2: ADANIPOWER 1st choice (100%), BEL fallback (100%)."""
+    primary_inst = client.resolve_instrument(primary_cfg.symbol)
+    fallback_inst = client.resolve_instrument(fallback_cfg.symbol)
+    ledger = TradeLedger(
+        log_dir=primary_cfg.log_dir,
+        mode=primary_cfg.mode,
+        symbol="BTST_PRIORITY",
+        starting_capital_inr=primary_cfg.capital_inr,
+    )
+    p_sym = "".join(ch for ch in primary_inst.trading_symbol.lower() if ch.isalnum() or ch in ("_", "-"))
+    f_sym = "".join(ch for ch in fallback_inst.trading_symbol.lower() if ch.isalnum() or ch in ("_", "-"))
+    primary_state = BtstStateStore(primary_cfg.log_dir / f"{primary_cfg.mode.lower()}_{p_sym}_btst_state.json")
+    fallback_state = BtstStateStore(fallback_cfg.log_dir / f"{fallback_cfg.mode.lower()}_{f_sym}_btst_state.json")
+
+    logger.info(
+        "Started %s Priority BTST-2 Bot | 1st=%s, Fallback=%s | %s (%.1fx, 100%% wallet) | Entry=%s-%s | Exit=%s-%s",
+        primary_cfg.mode.upper(),
+        primary_inst.scrip_code,
+        fallback_inst.scrip_code,
+        primary_cfg.product,
+        primary_cfg.leverage,
+        primary_cfg.entry_start.strftime("%H:%M"),
+        primary_cfg.entry_end.strftime("%H:%M"),
+        primary_cfg.exit_start.strftime("%H:%M"),
+        primary_cfg.exit_end.strftime("%H:%M"),
+    )
+
+    while not (stop_event and stop_event.is_set()):
+        try:
+            now = datetime.now(IST)
+            if now.weekday() < 5:
+                step_btst_priority_once(
+                    primary_cfg=primary_cfg,
+                    fallback_cfg=fallback_cfg,
+                    client=client,
+                    broker=broker,
+                    primary_inst=primary_inst,
+                    fallback_inst=fallback_inst,
+                    ledger=ledger,
+                    primary_state=primary_state,
+                    fallback_state=fallback_state,
+                    now_ist=now,
+                )
+        except Exception as exc:
+            logger.exception("Error in Priority BTST loop: %s", exc)
+        time.sleep(primary_cfg.poll_interval_sec)

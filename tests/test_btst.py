@@ -13,6 +13,7 @@ from bot.btst import (
     compute_btst_qty,
     evaluate_btst2_signal,
     step_btst_once,
+    step_btst_priority_once,
 )
 from bot.indstocks_api import Candle, IST, InstrumentInfo
 from bot.kotak_neo_api import KotakNeoClient
@@ -168,3 +169,76 @@ def test_bel_dual_capital_fraction_sizing(tmp_path: Path):
     assert state.open_position is not None
     # 50% of 10k = 5,000 * 4x = 20,000 / 415 = 48 shares
     assert state.open_position["qty"] == int((5_000.0 * 4.0) // 415.0)
+
+
+def test_priority_adanipower_first_then_bel_fallback(tmp_path: Path):
+    bars_adani = _make_daily_bars(19, 500.0)
+    bars_bel = _make_daily_bars(19, 400.0)
+    day1 = datetime(2026, 12, 24, 15, 22, tzinfo=IST)
+
+    adani_inst = InstrumentInfo(exchange="NSE", security_id="17388", trading_symbol="ADANIPOWER")
+    bel_inst = InstrumentInfo(exchange="NSE", security_id="383", trading_symbol="BEL")
+
+    class StubPriorityClient:
+        def __init__(self, adani_bullish: bool) -> None:
+            self.adani_bullish = adani_bullish
+
+        def get_ltp(self, scrip: str) -> float:
+            return 520.0 if "17388" in scrip else 415.0
+
+        def get_historical_candles(self, scrip: str, interval: str, _s: int, _e: int) -> list[Candle]:
+            if interval == "1day":
+                return bars_adani if "17388" in scrip else bars_bel
+            if "17388" in scrip:
+                if self.adani_bullish:
+                    return [Candle(ts=int(day1.replace(hour=9, minute=15).timestamp()), open=510.0, high=521.0, low=508.0, close=520.0)]
+                return [Candle(ts=int(day1.replace(hour=9, minute=15).timestamp()), open=525.0, high=526.0, low=518.0, close=520.0)]
+            return [Candle(ts=int(day1.replace(hour=9, minute=15).timestamp()), open=405.0, high=416.0, low=404.0, close=415.0)]
+
+    # Case 1: ADANIPOWER qualifies -> only ADANIPOWER enters, BEL is skipped
+    d1 = tmp_path / "case1"
+    c1 = StubPriorityClient(adani_bullish=True)
+    p_cfg = BtstConfig(mode="paper", symbol="NSE:ADANIPOWER", capital_inr=10_000.0, leverage=4.0, product="MTF", log_dir=d1)
+    f_cfg = BtstConfig(mode="paper", symbol="NSE:BEL", capital_inr=10_000.0, leverage=4.0, product="MTF", log_dir=d1)
+    p_state = BtstStateStore(d1 / "p.json")
+    f_state = BtstStateStore(d1 / "f.json")
+    act1, act2 = step_btst_priority_once(
+        primary_cfg=p_cfg,
+        fallback_cfg=f_cfg,
+        client=c1,
+        broker=PaperBroker(client=c1, log_dir=d1),
+        primary_inst=adani_inst,
+        fallback_inst=bel_inst,
+        ledger=TradeLedger(log_dir=d1, mode="paper", symbol="BTST_PRIORITY", starting_capital_inr=10_000.0),
+        primary_state=p_state,
+        fallback_state=f_state,
+        now_ist=day1,
+    )
+    assert act1 == "ENTERED"
+    assert act2 == "SKIPPED_PRIMARY_WON"
+    assert p_state.open_position is not None and p_state.open_position["qty"] == 76
+    assert f_state.open_position is None
+
+    # Case 2: ADANIPOWER fails (red candle) -> BEL enters with 100% funds
+    d2 = tmp_path / "case2"
+    c2 = StubPriorityClient(adani_bullish=False)
+    p_cfg2 = BtstConfig(mode="paper", symbol="NSE:ADANIPOWER", capital_inr=10_000.0, leverage=4.0, product="MTF", log_dir=d2)
+    f_cfg2 = BtstConfig(mode="paper", symbol="NSE:BEL", capital_inr=10_000.0, leverage=4.0, product="MTF", log_dir=d2)
+    p_state2 = BtstStateStore(d2 / "p.json")
+    f_state2 = BtstStateStore(d2 / "f.json")
+    act1b, act2b = step_btst_priority_once(
+        primary_cfg=p_cfg2,
+        fallback_cfg=f_cfg2,
+        client=c2,
+        broker=PaperBroker(client=c2, log_dir=d2),
+        primary_inst=adani_inst,
+        fallback_inst=bel_inst,
+        ledger=TradeLedger(log_dir=d2, mode="paper", symbol="BTST_PRIORITY", starting_capital_inr=10_000.0),
+        primary_state=p_state2,
+        fallback_state=f_state2,
+        now_ist=day1,
+    )
+    assert act1b == "NO_SIGNAL"
+    assert act2b == "ENTERED"
+    assert p_state2.open_position is None
+    assert f_state2.open_position is not None and f_state2.open_position["qty"] == int((10_000.0 * 4.0) // 415.0)
