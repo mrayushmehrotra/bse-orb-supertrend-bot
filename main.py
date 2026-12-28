@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from bot.broker import Broker, LiveBroker, PaperBroker
-from bot.indstocks_api import INDstocksClient
 from bot.kotak_neo_api import KotakNeoClient
 
 
@@ -43,20 +42,14 @@ def setup_logging(log_dir: Path) -> None:
     root.addHandler(file_handler)
 
 
-def _build_client(config: Any) -> Any:
-    if config.broker_provider == "kotak_neo":
-        return KotakNeoClient(
-            access_token=config.access_token,
-            mobile_number=config.kotak_mobile,
-            ucc=config.kotak_ucc,
-            mpin=config.kotak_mpin,
-            totp=config.kotak_totp,
-            totp_secret=config.kotak_totp_secret,
-            cache_dir=config.log_dir,
-        )
-    return INDstocksClient(
+def _build_client(config: Any) -> KotakNeoClient:
+    return KotakNeoClient(
         access_token=config.access_token,
-        base_url=config.base_url,
+        mobile_number=config.kotak_mobile,
+        ucc=config.kotak_ucc,
+        mpin=config.kotak_mpin,
+        totp=config.kotak_totp,
+        totp_secret=config.kotak_totp_secret,
         cache_dir=config.log_dir,
     )
 
