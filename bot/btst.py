@@ -216,10 +216,10 @@ def step_btst_once(
     today_str = now.strftime("%Y-%m-%d")
     cur_t = now.time()
 
-    # 1. Morning Exit: Sell overnight MTF position at Next Session Open (09:15 - 09:30 IST)
+    # 1. Morning Exit: Sell overnight MTF position at Next Session Open (>= 09:15 IST, including catch-up after restart)
     if state.open_position is not None:
         entry_date = str(state.open_position.get("entry_date", ""))
-        if entry_date < today_str and config.exit_start <= cur_t <= config.exit_end:
+        if entry_date < today_str and cur_t >= config.exit_start:
             qty = int(state.open_position["qty"])
             entry_price = float(state.open_position["entry_price"])
             entry_time = str(state.open_position.get("entry_time_ist", entry_date))
@@ -328,6 +328,7 @@ def step_btst_once(
         }
         state.last_entry_date = today_str
         state.save()
+        ledger.set_open_position(state.open_position)
         logger.info(
             "[BTST ENTRY] Bought %d %s (%s %.0fx) @ %.2f | SMA20=%.2f IBS=%.2f",
             qty,
@@ -475,6 +476,58 @@ def step_btst_priority_once(
     return act1, act2
 
 
+def resume_open_positions(
+    *,
+    configs_and_states: list[tuple[BtstConfig, InstrumentInfo, BtstStateStore]],
+    client: Any,
+    ledger: TradeLedger,
+    now_ist: datetime | None = None,
+) -> None:
+    """Resume persisted overnight trades on startup, or adopt open live MTF positions from broker."""
+    now = now_ist or datetime.now(IST)
+    today_str = now.strftime("%Y-%m-%d")
+    yesterday_str = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    for cfg, inst, state in configs_and_states:
+        if state.open_position is not None:
+            ledger.set_open_position(state.open_position)
+            logger.info(
+                "[RESUME] Continuing open %s trade: BUY %s %s @ %.2f (from %s)",
+                cfg.mode.upper(),
+                state.open_position.get("qty"),
+                inst.trading_symbol,
+                float(state.open_position.get("entry_price", 0.0)),
+                state.open_position.get("entry_date"),
+            )
+            return
+
+    if any(cfg.mode == "live" for cfg, _, _ in configs_and_states) and hasattr(client, "get_open_mtf_position"):
+        for cfg, inst, state in configs_and_states:
+            pos = client.get_open_mtf_position(inst.trading_symbol)
+            if pos and int(pos.get("qty", 0)) > 0:
+                entry_dt = yesterday_str if now.time() < cfg.entry_start else today_str
+                state.open_position = {
+                    "symbol": inst.trading_symbol,
+                    "exchange": inst.exchange,
+                    "security_id": inst.security_id,
+                    "qty": int(pos["qty"]),
+                    "entry_price": float(pos.get("entry_price", 0.0)),
+                    "entry_date": entry_dt,
+                    "entry_time_ist": now.strftime("%Y-%m-%d %H:%M:%S"),
+                    "order_id": "BROKER-SYNC",
+                    "product": cfg.product,
+                }
+                state.save()
+                ledger.set_open_position(state.open_position)
+                logger.info(
+                    "[RESUME-SYNC] Adopted open LIVE MTF position from broker: BUY %d %s @ %.2f",
+                    state.open_position["qty"],
+                    inst.trading_symbol,
+                    state.open_position["entry_price"],
+                )
+                return
+
+
 def run_btst_priority_loop(
     *,
     primary_cfg: BtstConfig,
@@ -496,6 +549,15 @@ def run_btst_priority_loop(
     f_sym = "".join(ch for ch in fallback_inst.trading_symbol.lower() if ch.isalnum() or ch in ("_", "-"))
     primary_state = BtstStateStore(primary_cfg.log_dir / f"{primary_cfg.mode.lower()}_{p_sym}_btst_state.json")
     fallback_state = BtstStateStore(fallback_cfg.log_dir / f"{fallback_cfg.mode.lower()}_{f_sym}_btst_state.json")
+
+    resume_open_positions(
+        configs_and_states=[
+            (primary_cfg, primary_inst, primary_state),
+            (fallback_cfg, fallback_inst, fallback_state),
+        ],
+        client=client,
+        ledger=ledger,
+    )
 
     logger.info(
         "Started %s Priority BTST-2 Bot | 1st=%s, Fallback=%s | %s (%.1fx, 100%% wallet) | Entry=%s-%s | Exit=%s-%s",

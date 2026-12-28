@@ -441,3 +441,39 @@ class KotakNeoClient:
         if str(payload.get("stat", "")).lower() not in ("ok", "success", ""):
             raise KotakNeoAPIError(f"Kotak order rejected: {payload}")
         return {"order_id": payload.get("nOrdNo") or payload.get("order_id") or "KOTAK-OK", "raw": payload}
+
+    def get_open_mtf_position(self, trading_symbol: str) -> dict[str, float | int] | None:
+        """Fetch open MTF net-buy position for trading_symbol via GET /quick/user/positions."""
+        target = trading_symbol.upper().replace("-EQ", "").strip()
+        try:
+            resp = self.session.get(
+                f"{self.base_url}/quick/user/positions",
+                headers=self._auth_headers(),
+                timeout=self.timeout,
+            )
+            if resp.status_code >= 400:
+                return None
+            payload = resp.json()
+            rows = payload.get("data") if isinstance(payload, dict) else payload
+            if not isinstance(rows, list):
+                return None
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                prod = str(row.get("prod") or row.get("pc") or "").upper()
+                if prod != "MTF":
+                    continue
+                sym = str(row.get("trdSym") or row.get("sym") or "").upper().replace("-EQ", "").strip()
+                if sym != target:
+                    continue
+                buy_qty = int(float(row.get("flBuyQty") or row.get("buyQty") or 0))
+                sell_qty = int(float(row.get("flSellQty") or row.get("sellQty") or 0))
+                net_qty = buy_qty - sell_qty
+                if net_qty <= 0:
+                    continue
+                buy_amt = float(row.get("buyAmt") or 0.0)
+                avg_px = (buy_amt / buy_qty) if buy_qty > 0 and buy_amt > 0 else float(row.get("avgPrc") or 0.0)
+                return {"qty": net_qty, "entry_price": round(avg_px, 2)}
+        except Exception as exc:
+            logger.debug("Could not fetch Kotak Neo MTF positions: %s", exc)
+        return None

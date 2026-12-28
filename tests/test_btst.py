@@ -12,6 +12,7 @@ from bot.btst import (
     BtstStateStore,
     compute_btst_qty,
     evaluate_btst2_signal,
+    resume_open_positions,
     step_btst_once,
     step_btst_priority_once,
 )
@@ -242,3 +243,55 @@ def test_priority_adanipower_first_then_bel_fallback(tmp_path: Path):
     assert act2b == "ENTERED"
     assert p_state2.open_position is None
     assert f_state2.open_position is not None and f_state2.open_position["qty"] == int((10_000.0 * 4.0) // 415.0)
+
+
+def test_resume_after_termux_close_and_late_morning_exit(tmp_path: Path):
+    adani_inst = InstrumentInfo(exchange="NSE", security_id="17388", trading_symbol="ADANIPOWER")
+    bel_inst = InstrumentInfo(exchange="NSE", security_id="383", trading_symbol="BEL")
+
+    class StubLiveClient:
+        def get_ltp(self, _s: str) -> float:
+            return 530.0
+
+        def get_open_mtf_position(self, sym: str):
+            if sym == "ADANIPOWER":
+                return {"qty": 76, "entry_price": 520.0}
+            return None
+
+    client = StubLiveClient()
+    p_cfg = BtstConfig(mode="live", symbol="NSE:ADANIPOWER", capital_inr=10_000.0, leverage=4.0, product="MTF", log_dir=tmp_path)
+    f_cfg = BtstConfig(mode="live", symbol="NSE:BEL", capital_inr=10_000.0, leverage=4.0, product="MTF", log_dir=tmp_path)
+    p_state = BtstStateStore(tmp_path / "p_live.json")
+    f_state = BtstStateStore(tmp_path / "f_live.json")
+    ledger = TradeLedger(log_dir=tmp_path, mode="live", symbol="BTST_PRIORITY", starting_capital_inr=10_000.0)
+
+    # Simulate Termux reopened at 09:45 IST (after 09:30) with empty local state
+    late_morning = datetime(2026, 12, 25, 9, 45, tzinfo=IST)
+    resume_open_positions(
+        configs_and_states=[(p_cfg, adani_inst, p_state), (f_cfg, bel_inst, f_state)],
+        client=client,
+        ledger=ledger,
+        now_ist=late_morning,
+    )
+    assert p_state.open_position is not None
+    assert p_state.open_position["qty"] == 76
+
+    # Reload from disk (like a fresh process) and verify catch-up exit triggers at 09:45 IST
+    reloaded_p_state = BtstStateStore(tmp_path / "p_live.json")
+    broker = PaperBroker(client=client, log_dir=tmp_path)
+    act1, _ = step_btst_priority_once(
+        primary_cfg=p_cfg,
+        fallback_cfg=f_cfg,
+        client=client,
+        broker=broker,
+        primary_inst=adani_inst,
+        fallback_inst=bel_inst,
+        ledger=ledger,
+        primary_state=reloaded_p_state,
+        fallback_state=f_state,
+        now_ist=late_morning,
+    )
+    assert act1 == "EXITED"
+    assert reloaded_p_state.open_position is None
+    assert len(ledger.trades) == 1
+    assert ledger.trades[0]["pnl"] == 76 * (530.0 - 520.0)
