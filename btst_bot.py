@@ -5,10 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from bot.btst import BtstConfig, run_btst_priority_loop
-from bot.config import (
-    _prompt_choice,
-    _prompt_kotak_creds,
-)
+from bot.config import _prompt_kotak_creds
 from bot.env_loader import load_dotenv
 from main import _build_broker, _build_client, setup_logging
 
@@ -17,16 +14,15 @@ BTST_SYMBOLS = ("NSE:ADANIPOWER", "NSE:BEL")
 
 
 def load_btst_configs_interactive() -> list[BtstConfig]:
-    """Configure Kotak Neo and return [ADANIPOWER (1st), BEL (fallback)] MTF 4x BTST-2 configs."""
+    """Configure Kotak Neo in LIVE mode for ADANIPOWER (1st) -> BEL (fallback) MTF 4x BTST-2."""
     load_dotenv()
 
-    print("\n=== ADANIPOWER (1st) -> BEL (Fallback) MTF 4x BTST-2 Bot (Kotak Neo Only) ===")
-    mode = _prompt_choice("Select trading mode", ["paper", "live"], default="paper")
+    print("\n=== ADANIPOWER (1st) -> BEL (Fallback) MTF 4x BTST-2 Bot (Kotak Neo LIVE) ===")
     creds = _prompt_kotak_creds()
 
     return [
         BtstConfig(
-            mode=mode,
+            mode="live",
             broker_provider="kotak_neo",
             access_token=creds["access_token"],
             kotak_mobile=creds["mobile_number"],
