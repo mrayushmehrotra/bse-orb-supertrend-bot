@@ -9,7 +9,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from bot.indicators import Candle
-from shark_us.broker import PaperUSBroker, USStockLedger
+from shark_us.broker import LiveUSBroker, PaperUSBroker, USStockLedger
+from shark_us.shark_api import SharkAPIError, SharkClient
 from shark_us.strategy import NY_TZ, NYORBStockStrategy, USStockConfig
 
 
@@ -54,6 +55,62 @@ class TestNYORBStockStrategy(unittest.TestCase):
         self.assertEqual(data["total_trades"], 1)
         self.assertEqual(data["winning_trades"], 1)
         self.assertGreater(data["total_pnl_usdt"], 0.0)
+
+    def test_live_broker_attaches_native_sl_tp_without_extra_limit_order(self) -> None:
+        from unittest.mock import MagicMock
+
+        client = SharkClient("k", "s")
+        client._signed_request = MagicMock(return_value={"orderId": "SHK-1", "price": 200.0})
+        broker = LiveUSBroker(client, margin_asset="INR")
+
+        fill = broker.open_position(
+            pair="AMZNUSDT",
+            side="LONG",
+            qty=0.10,
+            ref_price=200.0,
+            sl_price=195.0,
+            tp_price=205.0,
+        )
+        self.assertEqual(fill, 200.0)
+        # Only 1 API call (MARKET with stopLossPrice & takeProfitPrice), no extra LIMIT order!
+        self.assertEqual(client._signed_request.call_count, 1)
+        _method, path, payload = client._signed_request.call_args[0]
+        self.assertEqual(path, "/v1/order/place-order")
+        self.assertEqual(payload["type"], "MARKET")
+        self.assertEqual(payload["stopLossPrice"], 195.0)
+        self.assertEqual(payload["takeProfitPrice"], 205.0)
+
+    def test_margin_error_stops_retry_and_respects_can_open_cap(self) -> None:
+        ny_open = datetime(2026, 12, 24, 9, 30, 0, tzinfo=NY_TZ)
+        candles: list[Candle] = []
+        for i in range(6):
+            ts = int((ny_open + timedelta(minutes=5 * i)).timestamp())
+            candles.append(Candle(ts=ts, open=141.0, high=142.0, low=140.0, close=141.0))
+        candles.append(Candle(ts=int((ny_open + timedelta(minutes=30)).timestamp()), open=141.5, high=143.5, low=141.0, close=143.0))
+
+        class MarginFailBroker:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def open_position(self, **_kwargs) -> float:
+                self.calls += 1
+                raise SharkAPIError('Shark POST /v1/order/place-order failed (400): {"error":"3018","details":"Insufficient margin"}')
+
+            def close_position(self, **_kwargs) -> float:
+                return 0.0
+
+        cfg = USStockConfig(mode="live", pairs=("AMZNUSDT",), orb_minutes_list=(30,), log_dir=self.log_dir)
+        fail_broker = MarginFailBroker()
+        strat = NYORBStockStrategy("AMZNUSDT", 30, cfg, fail_broker, self.ledger)
+        strat.on_candles(candles, now_ny=ny_open + timedelta(minutes=40))
+        self.assertEqual(fail_broker.calls, 1)
+        self.assertEqual(strat.trades_today, 1)
+
+        # Second pair blocked by can_open_fn (cap reached)
+        strat_blocked = NYORBStockStrategy("TSLAUSDT", 30, cfg, self.broker, self.ledger, can_open_fn=lambda _p: False)
+        strat_blocked.on_candles(candles, now_ny=ny_open + timedelta(minutes=40))
+        self.assertIsNone(strat_blocked.position)
+        self.assertEqual(strat_blocked.trades_today, 1)
 
 
 if __name__ == "__main__":

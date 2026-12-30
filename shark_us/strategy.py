@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bot.indicators import Candle
@@ -53,6 +53,7 @@ class USStockConfig:
     lot_step: float = 0.01  # Shark US stocks quantityPrecision=2
     min_qty: float = 0.01
     margin_asset: str = "INR"
+    max_open_positions: int = 5
     entry_cutoff_hours: float = 6.0
     poll_interval_sec: int = 5
     log_dir: Path = field(default_factory=lambda: Path("logs"))
@@ -87,12 +88,14 @@ class NYORBStockStrategy:
         session_tz: tzinfo = NY_TZ,
         open_time: str | None = None,
         session_tag: str = "NY",
+        can_open_fn: Callable[[str], bool] | None = None,
     ) -> None:
         self.pair = pair
         self.orb_minutes = orb_minutes
         self.session_tz = session_tz
         self.open_time = open_time or config.ny_open_time
         self.session_tag = session_tag
+        self.can_open_fn = can_open_fn
         self.ledger_key = f"{pair}_{session_tag}_{orb_minutes}m"
         self.config = config
         self.broker = broker
@@ -241,20 +244,33 @@ class NYORBStockStrategy:
                     self._enter("SHORT", c, self.orb_high, close_dt)
 
     def _enter(self, side: str, candle: Candle, sl_price: float, entry_dt: datetime) -> None:
+        if self.can_open_fn is not None and not self.can_open_fn(self.pair):
+            logger.info("[%s %dm] Skipping %s entry: pair already has an open trade or max_open_positions=%d reached.", self.pair, self.orb_minutes, side, self.config.max_open_positions)
+            self.trades_today += 1
+            return
+
         entry = candle.close
         one_r = abs(entry - sl_price)
         if one_r <= 0:
             return
         tp_price = entry + self.config.rr_ratio * one_r if side == "LONG" else entry - self.config.rr_ratio * one_r
         qty = self._calculate_qty(entry)
-        fill = self.broker.open_position(
-            pair=self.pair,
-            side=side,
-            qty=qty,
-            ref_price=entry,
-            sl_price=sl_price,
-            tp_price=tp_price,
-        )
+        try:
+            fill = self.broker.open_position(
+                pair=self.pair,
+                side=side,
+                qty=qty,
+                ref_price=entry,
+                sl_price=sl_price,
+                tp_price=tp_price,
+            )
+        except Exception as exc:
+            msg = str(exc)
+            if "3018" in msg or "Insufficient margin" in msg:
+                logger.warning("[%s %dm] Insufficient margin (%s); skipping further retries today.", self.pair, self.orb_minutes, msg)
+                self.trades_today += 1
+                return
+            raise
         tid = f"US-{uuid.uuid4().hex[:8].upper()}"
         self.position = USPosition(
             trade_id=tid,
@@ -285,13 +301,29 @@ class NYORBStockStrategy:
 
 def run_us_stocks_bot(config: USStockConfig, client: SharkClient, broker: USBroker) -> None:
     """Poll Shark Exchange for NY US stock perpetuals (30m + 60m ORB)."""
+    if config.mode == "live":
+        for pair in config.pairs:
+            try:
+                client.set_leverage(pair, int(config.leverage))
+            except Exception as exc:
+                logger.warning("[%s] Could not set leverage to %gx: %s", pair, config.leverage, exc)
+
     ledger = USStockLedger(
         log_dir=config.log_dir,
         mode=config.mode,
         starting_equity_usdt=100.0,
     )
-    strategies: dict[str, list[NYORBStockStrategy]] = {
-        pair: [
+    strategies: dict[str, list[NYORBStockStrategy]] = {}
+
+    def _can_open(pair_name: str) -> bool:
+        pair_strats = strategies.get(pair_name, [])
+        if any(s.position is not None for s in pair_strats):
+            return False
+        total_open = sum(1 for slist in strategies.values() for s in slist if s.position is not None)
+        return total_open < config.max_open_positions
+
+    for pair in config.pairs:
+        strategies[pair] = [
             NYORBStockStrategy(
                 pair=pair,
                 orb_minutes=om,
@@ -301,11 +333,10 @@ def run_us_stocks_bot(config: USStockConfig, client: SharkClient, broker: USBrok
                 session_tz=NY_TZ,
                 open_time=config.ny_open_time,
                 session_tag="NY",
+                can_open_fn=_can_open,
             )
             for om in config.orb_minutes_list
         ]
-        for pair in config.pairs
-    }
     stop_event = threading.Event()
 
     def _handle_stop(signum: int, _frame: object) -> None:

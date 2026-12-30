@@ -184,7 +184,6 @@ class LiveUSBroker:
         tp_price: float,
     ) -> float:
         entry_txn = "BUY" if side == "LONG" else "SELL"
-        exit_txn = "SELL" if side == "LONG" else "BUY"
 
         resp = self.client.place_market_order(
             pair=pair,
@@ -192,21 +191,18 @@ class LiveUSBroker:
             quantity=qty,
             reduce_only=False,
             margin_asset=self.margin_asset,
+            stop_loss_price=sl_price,
+            take_profit_price=tp_price,
         )
-        logger.info("[LIVE] Market %s %s qty=%.2f resp=%s", entry_txn, pair, qty, resp)
-
-        try:
-            tp_resp = self.client.place_take_profit_order(
-                pair=pair,
-                side=exit_txn,
-                quantity=qty,
-                tp_price=tp_price,
-                margin_asset=self.margin_asset,
-            )
-            logger.info("[LIVE] Placed 1:1R LIMIT TP=%.2f (%s)", tp_price, tp_resp)
-        except Exception as exc:
-            logger.warning("[LIVE] TP limit order skipped (%s); bot will monitor TP on candles.", exc)
-
+        logger.info(
+            "[LIVE] Market %s %s qty=%.2f | SL=%.2f | TP=%.2f | resp=%s",
+            entry_txn,
+            pair,
+            qty,
+            sl_price,
+            tp_price,
+            resp,
+        )
         return float(resp.get("price") or ref_price)
 
     def close_position(

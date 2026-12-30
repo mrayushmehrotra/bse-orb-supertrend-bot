@@ -146,6 +146,14 @@ class SharkClient:
         candles.sort(key=lambda c: c.ts)
         return candles
 
+    def set_leverage(self, pair: str, leverage: int) -> dict[str, Any]:
+        """Set contract leverage via POST /v1/exchange/update/leverage."""
+        return self._signed_request(
+            "POST",
+            "/v1/exchange/update/leverage",
+            {"contractName": pair, "leverage": int(leverage)},
+        )
+
     def place_market_order(
         self,
         *,
@@ -154,20 +162,27 @@ class SharkClient:
         quantity: float,
         reduce_only: bool = False,
         margin_asset: str = "USDT",
+        stop_loss_price: float | None = None,
+        take_profit_price: float | None = None,
     ) -> dict[str, Any]:
-        """Place a MARKET futures order via POST /v1/order/place-order."""
+        """Place a MARKET futures order (with optional native SL/TP) via POST /v1/order/place-order."""
+        body: dict[str, Any] = {
+            "symbol": pair,
+            "side": side,
+            "type": "MARKET",
+            "quantity": quantity,
+            "reduceOnly": reduce_only,
+            "marginAsset": margin_asset,
+            "placeType": "ORDER_FORM",
+        }
+        if stop_loss_price is not None:
+            body["stopLossPrice"] = round(stop_loss_price, 2)
+        if take_profit_price is not None:
+            body["takeProfitPrice"] = round(take_profit_price, 2)
         return self._signed_request(
             "POST",
             "/v1/order/place-order",
-            {
-                "symbol": pair,
-                "side": side,
-                "type": "MARKET",
-                "quantity": quantity,
-                "reduceOnly": reduce_only,
-                "marginAsset": margin_asset,
-                "placeType": "ORDER_FORM",
-            },
+            body,
         )
 
     def place_stop_loss_order(
