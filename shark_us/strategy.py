@@ -55,6 +55,7 @@ class USStockConfig:
     margin_asset: str = "INR"
     max_open_positions: int = 5
     entry_cutoff_hours: float = 6.0
+    max_entry_lag_sec: int = 600  # Only enter within 10 min of breakout candle close (never 30m/1h late)
     poll_interval_sec: int = 5
     log_dir: Path = field(default_factory=lambda: Path("logs"))
 
@@ -174,11 +175,30 @@ class NYORBStockStrategy:
             return
 
         today = now_ny.date()
+        today_str = today.strftime("%Y-%m-%d")
         if self.session_date != today and self.position is None:
             self.session_date = today
             self.orb_high = None
             self.orb_low = None
-            self.trades_today = 0
+            # Restore open position or daily lock from ledger so restarts never re-enter same stock
+            saved = self.ledger.open_positions.get(self.ledger_key)
+            if isinstance(saved, dict) and saved.get("pair") == self.pair:
+                self.position = USPosition(
+                    trade_id=str(saved.get("trade_id", "RESTORED")),
+                    pair=self.pair,
+                    side=str(saved["side"]),
+                    qty=float(saved["qty"]),
+                    entry_price=float(saved["entry_price"]),
+                    entry_time_ny=str(saved.get("entry_time_ny", today_str)),
+                    sl_price=float(saved["sl_price"]),
+                    tp_price=float(saved["tp_price"]),
+                    entry_ts=int(saved.get("entry_ts", 0)),
+                )
+                self.trades_today = 1
+            elif self.ledger.has_traded_on_date(self.pair, today_str):
+                self.trades_today = 1
+            else:
+                self.trades_today = 0
 
         hh, mm = (int(x) for x in self.open_time.split(":"))
         orb_start = datetime(today.year, today.month, today.day, hh, mm, 0, tzinfo=self.session_tz)
@@ -233,10 +253,12 @@ class NYORBStockStrategy:
                 )
 
             assert self.orb_high is not None and self.orb_low is not None
+            candle_age_sec = now_ts - (c.ts + tf_sec)
             if (
                 self.trades_today == 0
                 and c.ts >= int(orb_end.timestamp())
                 and close_dt <= cutoff
+                and candle_age_sec <= self.config.max_entry_lag_sec
             ):
                 if c.close > self.orb_high:
                     self._enter("LONG", c, self.orb_low, close_dt)
@@ -293,8 +315,10 @@ class NYORBStockStrategy:
                 "side": side,
                 "qty": qty,
                 "entry_price": round(fill, 2),
+                "entry_time_ny": entry_dt.strftime("%Y-%m-%d %H:%M:%S"),
                 "sl_price": round(sl_price, 2),
                 "tp_price": round(tp_price, 2),
+                "entry_ts": candle.ts,
             },
         )
 

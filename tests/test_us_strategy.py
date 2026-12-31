@@ -112,6 +112,34 @@ class TestNYORBStockStrategy(unittest.TestCase):
         self.assertIsNone(strat_blocked.position)
         self.assertEqual(strat_blocked.trades_today, 1)
 
+    def test_restart_after_tp_does_not_reenter_and_blocks_stale_breakout(self) -> None:
+        ny_open = datetime(2026, 12, 24, 9, 30, 0, tzinfo=NY_TZ)
+        candles: list[Candle] = []
+        for i in range(6):
+            ts = int((ny_open + timedelta(minutes=5 * i)).timestamp())
+            candles.append(Candle(ts=ts, open=141.0, high=142.0, low=140.0, close=141.0))
+        # 10:00 breakout -> closes at 10:05
+        candles.append(Candle(ts=int((ny_open + timedelta(minutes=30)).timestamp()), open=141.5, high=143.5, low=141.0, close=143.0))
+        # 10:05 TP hit
+        candles.append(Candle(ts=int((ny_open + timedelta(minutes=35)).timestamp()), open=143.0, high=146.5, low=142.5, close=146.0))
+
+        cfg = USStockConfig(mode="paper", pairs=("NVDAUSDT",), orb_minutes_list=(30,), log_dir=self.log_dir)
+        strat1 = NYORBStockStrategy("NVDAUSDT", 30, cfg, self.broker, self.ledger)
+        strat1.on_candles(candles, now_ny=ny_open + timedelta(minutes=41))
+        self.assertEqual(len(self.ledger.trades), 1)
+
+        # Simulate re-running the bot later the same day -> must NOT re-enter NVDAUSDT
+        reloaded_ledger = USStockLedger(self.log_dir, mode="paper", starting_equity_usdt=100.0)
+        strat2 = NYORBStockStrategy("NVDAUSDT", 30, cfg, self.broker, reloaded_ledger)
+        strat2.on_candles(candles, now_ny=ny_open + timedelta(minutes=42))
+        self.assertIsNone(strat2.position)
+        self.assertEqual(len(reloaded_ledger.trades), 1)
+
+        # Fresh stock AMDUSDT started 45 min AFTER breakout candle -> must NOT enter stale breakout
+        strat_late = NYORBStockStrategy("AMDUSDT", 30, cfg, self.broker, reloaded_ledger)
+        strat_late.on_candles(candles[:7], now_ny=ny_open + timedelta(minutes=80))
+        self.assertIsNone(strat_late.position)
+
 
 if __name__ == "__main__":
     unittest.main()

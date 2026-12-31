@@ -60,8 +60,20 @@ class USStockLedger:
                 )
                 if isinstance(data.get("trades"), list):
                     self.trades = data["trades"]
+                if isinstance(data.get("open_positions"), dict):
+                    self.open_positions = data["open_positions"]
         except (OSError, json.JSONDecodeError, ValueError):
             pass
+
+    def has_traded_on_date(self, pair: str, ny_date_str: str) -> bool:
+        """Return True if pair already entered or completed a trade on ny_date_str (YYYY-MM-DD)."""
+        for t in self.trades:
+            if t.get("pair") == pair and str(t.get("entry_time_ny", "")).startswith(ny_date_str):
+                return True
+        for snap in self.open_positions.values():
+            if isinstance(snap, dict) and snap.get("pair") == pair:
+                return True
+        return False
 
     @property
     def total_pnl_usdt(self) -> float:
